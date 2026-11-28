@@ -41,8 +41,11 @@ private:
     // Robot command
     Vec3 _pcd;
     Vec3 _vCmdGlobal, _vCmdBody;
+    Vec2 _previousVelocityCommand = Vec2::Zero();
+    bool _stepping = false;
+    double _settledTime = 0.0;
     double _yawCmd, _dYawCmd;
-    double _dYawCmdPast;
+    double _dYawCmdPast = 0.0;
     Vec3 _wCmdGlobal;
     Vec34 _posFeetGlobalGoal, _velFeetGlobalGoal;
     Vec34 _posFeet2BGoal, _velFeet2BGoal;

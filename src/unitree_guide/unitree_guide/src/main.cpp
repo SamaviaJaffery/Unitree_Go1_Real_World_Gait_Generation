@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <csignal>
 #include <sched.h>
+#include <cstdlib>
+#include <string>
 
 #include "control/ControlFrame.h"
 #include "control/CtrlComponents.h"
@@ -42,6 +44,13 @@ void setProcessScheduler()
 
 int main(int argc, char **argv)
 {
+    const char *gaitSetting = std::getenv("GO1_GAIT");
+    const std::string gait = gaitSetting ? gaitSetting : "trot";
+    if (gait != "walk" && gait != "trot") {
+        std::cerr << "GO1_GAIT must be walk or trot." << std::endl;
+        return 1;
+    }
+
     /* set real-time process */
     setProcessScheduler();
     /* set the print format */
@@ -76,8 +85,13 @@ int main(int argc, char **argv)
     ctrlComp->robotModel = new Go1Robot();
 #endif
 
-    ctrlComp->waveGen = new WaveGenerator(0.45, 0.5, Vec4(0, 0.5, 0.5, 0)); // Trot
-    // ctrlComp->waveGen = new WaveGenerator(1.1, 0.75, Vec4(0, 0.25, 0.5, 0.75));  //Crawl, only for sim
+    if (gait == "walk") {
+        // Four-beat walk; requires hardware validation.
+        ctrlComp->waveGen = new WaveGenerator(1.1, 0.75, Vec4(0, 0.25, 0.5, 0.75));
+    } else {
+        ctrlComp->waveGen = new WaveGenerator(0.45, 0.5, Vec4(0, 0.5, 0.5, 0));
+    }
+    std::cout << "Selected gait: " << gait << std::endl;
     // ctrlComp->waveGen = new WaveGenerator(0.4, 0.6, Vec4(0, 0.5, 0.5, 0));  //Walking Trot, only for sim
     // ctrlComp->waveGen = new WaveGenerator(0.4, 0.35, Vec4(0, 0.5, 0.5, 0));  //Running Trot, only for sim
     // ctrlComp->waveGen = new WaveGenerator(0.4, 0.7, Vec4(0, 0, 0, 0));  //Pronk, only for sim

@@ -3,6 +3,8 @@
 ***********************************************************************/
 #include "FSM/State_Trotting.h"
 #include <iomanip>
+#include <cstdlib>
+#include <string>
 
 State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
              :FSMState(ctrlComp, FSMStateName::TROTTING, "trotting"), 
@@ -35,6 +37,13 @@ State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
     _vyLim = _robModel->getRobVelLimitY();
     _wyawLim = _robModel->getRobVelLimitYaw();
 
+    const char *gaitSetting = std::getenv("GO1_GAIT");
+    if (gaitSetting && std::string(gaitSetting) == "walk") {
+        _vxLim << -0.10, 0.10;
+        _vyLim << -0.10, 0.10;
+        _gaitHeight = 0.04;
+    }
+
 }
 
 State_Trotting::~State_Trotting(){
@@ -45,7 +54,11 @@ void State_Trotting::enter(){
     _pcd = _est->getPosition();
     _pcd(2) = -_robModel->getFeetPosIdeal()(2, 0);
     _vCmdBody.setZero();
+    _previousVelocityCommand.setZero();
+    _stepping = false;
+    _settledTime = 0.0;
     _yawCmd = _lowState->getYaw();
+    _dYawCmdPast = 0.0;
     _Rd = rotz(_yawCmd);
     _wCmdGlobal.setZero();
 
@@ -109,7 +122,6 @@ void State_Trotting::run(){
             _lowCmd->setStableGain(i);
         }
     }
-
 }
 
 bool State_Trotting::checkStepOrNot(){
@@ -117,13 +129,27 @@ bool State_Trotting::checkStepOrNot(){
         (fabs(_vCmdBody(1)) > 0.03) ||
         (fabs(_posError(0)) > 0.08) ||
         (fabs(_posError(1)) > 0.08) ||
+        (fabs(_vCmdGlobal(0)) > 0.03) ||
+        (fabs(_vCmdGlobal(1)) > 0.03) ||
         (fabs(_velError(0)) > 0.05) ||
         (fabs(_velError(1)) > 0.05) ||
         (fabs(_dYawCmd) > 0.20) ){
-        return true;
-    }else{
-        return false;
+        _stepping = true;
+        _settledTime = 0.0;
+        return _stepping;
     }
+
+    // Require sustained low motion; one quiet sample must not end stepping.
+    const bool settled = _velBody.head<2>().norm() < 0.03 &&
+                         _velError.head<2>().norm() < 0.03 &&
+                         _vCmdGlobal.head<2>().norm() < 0.01 &&
+                         fabs(_lowState->getGyroGlobal()(2)) < 0.10;
+    _settledTime = settled ? _settledTime + _ctrlComp->dt : 0.0;
+    if (_settledTime >= 0.20) {
+        _stepping = false;
+        _settledTime = 0.20;
+    }
+    return _stepping;
 }
 
 void State_Trotting::setHighCmd(double vx, double vy, double wz){
@@ -149,8 +175,13 @@ void State_Trotting::calcCmd(){
     /* Movement */
     _vCmdGlobal = _B2G_RotMat * _vCmdBody;
 
-    _vCmdGlobal(0) = saturation(_vCmdGlobal(0), Vec2(_velBody(0)-0.2, _velBody(0)+0.2));
-    _vCmdGlobal(1) = saturation(_vCmdGlobal(1), Vec2(_velBody(1)-0.2, _velBody(1)+0.2));
+    // Limit each horizontal command axis to 0.5 m/s^2, including on release.
+    const double velocityStep = 0.5 * _ctrlComp->dt;
+    _vCmdGlobal(0) = saturation(_vCmdGlobal(0), Vec2(_previousVelocityCommand(0)-velocityStep,
+                                                 _previousVelocityCommand(0)+velocityStep));
+    _vCmdGlobal(1) = saturation(_vCmdGlobal(1), Vec2(_previousVelocityCommand(1)-velocityStep,
+                                                 _previousVelocityCommand(1)+velocityStep));
+    _previousVelocityCommand = _vCmdGlobal.head<2>();
 
     _pcd(0) = saturation(_pcd(0) + _vCmdGlobal(0) * _ctrlComp->dt, Vec2(_posBody(0) - 0.05, _posBody(0) + 0.05));
     _pcd(1) = saturation(_pcd(1) + _vCmdGlobal(1) * _ctrlComp->dt, Vec2(_posBody(1) - 0.05, _posBody(1) + 0.05));
