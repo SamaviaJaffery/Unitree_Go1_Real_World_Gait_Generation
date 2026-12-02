@@ -290,7 +290,7 @@ void State_Canter::updateSupportTransfer() {
     const auto previous = _supportTransfer.state();
     _transferBodyStable = std::abs(_comPosition(2) - _reference(2)) <= .03 &&
                           std::abs(_comVelocity(2)) <= .15 &&
-                          _lowState->getGyro().norm() <= .6;
+                          _lowState->getGyro().norm() <= .80;
     _supportTransfer.advance(_dt, atRearRightTouchdown, _lowState->go1FootForce,
                              _lowState->go1FeedbackFresh && _lowState->go1FeedbackAvailable,
                              tick, _transferBodyStable,
