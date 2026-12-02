@@ -3,8 +3,7 @@
  Copyright (c) 2020-2023, Unitree Robotics.Co.Ltd.
  All rights reserved.
 
- Simulation-only gallop controller extensions.
- Inspired by Unitree Go1 locomotion architecture.
+ Simulation-only rotary gallop controller.
 **********************************************************************/
 
 #include "FSM/State_Gallop.h"
@@ -19,11 +18,9 @@
 namespace {
 
 double clip(double x, double lo, double hi) {
-    return std::max(lo, std::min(hi, x));
+    return std::max(lo, std::min(x, hi));
 }
 
-// Assumed Unitree leg ordering:
-// 0 = FR, 1 = FL, 2 = RR, 3 = RL
 Vec3 hip(int i) {
     return Vec3(
         i < 2 ? .1881 : -.1881,
@@ -78,7 +75,6 @@ void State_Gallop::enter() {
     _R0 = rotz(_lowState->getYaw());
     _R = _lowState->getRotMat();
 
-    // Go1 rigid-body properties.
     _mass = _ctrlComp->robotModel->getRobMass();
     _comBody = _ctrlComp->robotModel->getPcb();
     _inertia = _ctrlComp->robotModel->getRobInertial();
@@ -143,7 +139,7 @@ FSMStateName State_Gallop::checkChange() {
 
 
 // ------------------------------------------------------------
-// Gallop gait scheduling
+// Gallop scheduling
 // ------------------------------------------------------------
 
 #ifdef COMPILE_WITH_SIMULATION
@@ -153,7 +149,7 @@ void State_Gallop::updateGallopWave() {
     const long long now = getSystemTime();
 
     if (now < _lastTick) {
-        fail("simulation clock reset; restart controller");
+        fail("simulation clock reset");
         return;
     }
 
@@ -192,37 +188,19 @@ void State_Gallop::updateGallopWave() {
 
     _phaseTime = (now - _stageEpoch) * 1e-6;
 
-    // Left-leading rotary gallop:
-    //
-    // RR -> RL -> FR -> FL -> Flight
-    //
-    // Leg order:
-    // FR = 0
-    // FL = 1
-    // RR = 2
-    // RL = 3
-
-    WaveGenerator::sampleContactPhase(
-        _phaseTime,
-        _period,
-        _duty,
-        _bias,
-        *_ctrlComp->phase,
-        *_ctrlComp->contact,
-        true
-    );
+    updateRotaryGallopPhase();
 }
 
 #endif
 
 
+
 // ------------------------------------------------------------
-// Foot trajectory
+// Asymmetric rotary-gallop foot trajectory
 // ------------------------------------------------------------
 
-
-void State_Gallop::footTrajectory() {
-
+void State_Gallop::footTrajectory()
+{
     _gait.setGait(
         _command.head<2>(),
         0,
@@ -233,38 +211,71 @@ void State_Gallop::footTrajectory() {
 
     const Vec3 forward = _R0.col(0);
 
-    for (int i = 0; i < 4; ++i) {
-
+    for (int i = 0; i < 4; ++i)
+    {
         const bool front = (i < 2);
 
-        if (!(*_ctrlComp->contact)(i)) {
+        if ((*_ctrlComp->contact)(i))
+            continue;
 
-            const double phase =
-                clip((*_ctrlComp->phase)(i), 0.0, 1.0);
+        const double phase = clip(
+            (*_ctrlComp->phase)(i),
+            0.0,
+            1.0
+        );
 
-            const double shape = sin(M_PI * phase);
+        const double swingTime =
+            _period * (1.0 - _stanceFraction(i));
 
-            const double lift = front ? .010 : .015;
-            const double reach = front ? .020 : .010;
+        if (swingTime < 1e-5)
+            continue;
 
-            _feet.col(i) += forward * (reach * shape);
-            _feet(2, i) += lift * shape;
+        // Different horizontal reach for fore and hind legs.
+        const double reach =
+            front ? _frontReach : _rearReach;
 
-            const double swingTime =
-                _gaitWave.getTswing();
+        const double lift =
+            front ? _frontClearance : _rearClearance;
 
-            const double shapeVelocity =
-                M_PI * cos(M_PI * phase) / swingTime;
+        // Forelegs reach forward.
+        // Hind legs recover from their trailing position.
+        const double direction =
+            front ? 1.0 : -1.0;
 
-            _feetVel.col(i) +=
-                forward * (reach * shapeVelocity);
+        // Asymmetric horizontal profile.
+        const double extension =
+            phase < .65
+                ? smoothStep(phase / .65)
+                : 1.0 - smoothStep((phase - .65) / .35);
 
-            _feetVel(2, i) +=
-                lift * shapeVelocity;
-        }
+        // Smooth vertical trajectory.
+        const double height =
+            sin(M_PI * phase);
+
+        const double dExtension =
+            phase < .65
+                ? 6.0 * (phase / .65)
+                    * (1.0 - phase / .65) / .65
+                : -6.0 * ((phase - .65) / .35)
+                    * (1.0 - (phase - .65) / .35) / .35;
+
+        const double dHeight =
+            M_PI * cos(M_PI * phase);
+
+        _feet.col(i) +=
+            direction * forward * reach * extension;
+
+        _feet(2, i) +=
+            lift * height;
+
+        _feetVel.col(i) +=
+            direction * forward * reach
+            * dExtension / swingTime;
+
+        _feetVel(2, i) +=
+            lift * dHeight / swingTime;
     }
 }
-
 
 
 // ------------------------------------------------------------
@@ -273,18 +284,26 @@ void State_Gallop::footTrajectory() {
 
 Vec6 State_Gallop::bodyWrench() {
 
-    const double mass = _mass;
-
     const Vec3 gyro =
         _lowState->getGyroGlobal();
 
-    // Last scheduled touchdown belongs to the leading
-    // foreleg (FL), with offset 0.54T.
+        // Find the end of the final planned stance interval.
+    double stanceEndPhase = 0.0;
+
+    for (int i = 0; i < 4; ++i)
+    {
+        stanceEndPhase = std::max(
+            stanceEndPhase,
+            _bias(i) + _stanceFraction(i)
+        );
+    }
+
     const double stanceEnd =
-        (_lead + _duty) * _period;
+        stanceEndPhase * _period;
+
 
     const double flight =
-        _period - stanceEnd;
+        std::max(0.0, _period - stanceEnd);
 
     double z = active()
         ? _reference(2)
@@ -293,69 +312,65 @@ Vec6 State_Gallop::bodyWrench() {
     double vz = 0;
     double az = 0;
 
-    // Periodic vertical trajectory.
-    // Support phase: controlled acceleration.
-    // Flight phase: ballistic motion.
+    if (active() && flight > 0 && stanceEnd > 1e-6) {
 
-    if (active()) {
-
-        double t =
+        const double t =
             std::fmod(_phaseTime, _period);
 
-        double v0 = -9.81 * flight * .5;
+        const double v0 =
+            -9.81 * flight * .5;
 
-        double as =
+        const double supportAcceleration =
             9.81 * flight / stanceEnd;
 
         if (t < stanceEnd) {
 
-            z += v0 * t + .5 * as * t * t;
+            z +=
+                v0 * t
+                + .5 * supportAcceleration * t * t;
 
-            vz = v0 + as * t;
-            az = as;
+            vz = v0 + supportAcceleration * t;
+            az = supportAcceleration;
 
         } else {
 
-            double f = t - stanceEnd;
+            const double f = t - stanceEnd;
 
-            z += -v0 * f - .5 * 9.81 * f * f;
+            z +=
+                -v0 * f
+                - .5 * 9.81 * f * f;
 
             vz = -v0 - 9.81 * f;
             az = -9.81;
         }
     }
 
-    // Horizontal CoM reference.
-
     Vec3 desV = active()
         ? _command
         : Vec3::Zero();
 
     if (active())
-        _reference.head<2>() += desV.head<2>() * _dt;
+        _reference.head<2>() +=
+            desV.head<2>() * _dt;
 
     Vec3 err = _reference - _comPosition;
 
     Vec3 ddP;
 
-    // Horizontal body stabilization.
-
     ddP(0) =
-        (active() ? 20. : 100.) * err(0)
-        + (active() ? 8. : 20.)
+        (active() ? _bodyKpX : 100.) * err(0)
+        + (active() ? _bodyKdX : 20.)
         * (desV(0) - _comVelocity(0));
 
     ddP(1) =
-        (active() ? 50. : 100.) * err(1)
-        + (active() ? 12. : 20.)
+        (active() ? _bodyKpY : 100.) * err(1)
+        + (active() ? _bodyKdY : 20.)
         * (desV(1) - _comVelocity(1));
-
-    // Vertical trajectory tracking.
 
     ddP(2) =
         az
-        + 150 * (z - _comPosition(2))
-        + 20 * (vz - _comVelocity(2));
+        + _bodyKpZ * (z - _comPosition(2))
+        + _bodyKdZ * (vz - _comVelocity(2));
 
     if (!ddP.allFinite()) {
         fail("body acceleration");
@@ -363,11 +378,9 @@ Vec6 State_Gallop::bodyWrench() {
     }
 
     for (int i = 0; i < 2; ++i)
-        ddP(i) = clip(ddP(i), -4, 4);
+        ddP(i) = clip(ddP(i), -5, 5);
 
     ddP(2) = clip(ddP(2), -9.81, 15);
-
-    // Body attitude stabilization.
 
     Vec3 dW =
         100 * rotMatToExp(_R0 * _R.transpose())
@@ -381,12 +394,10 @@ Vec6 State_Gallop::bodyWrench() {
     for (int i = 0; i < 3; ++i)
         dW(i) = clip(dW(i), -60, 60);
 
-    // Centroidal Newton-Euler wrench.
-
     Vec6 requestedWrench;
 
     requestedWrench.head<3>() =
-        mass * (ddP - Vec3(0, 0, -9.81));
+        _mass * (ddP - Vec3(0, 0, -9.81));
 
     const Mat3 inertiaWorld =
         _R * _inertia * _R.transpose();
@@ -400,7 +411,7 @@ Vec6 State_Gallop::bodyWrench() {
 
 
 // ------------------------------------------------------------
-// Force allocation and Cartesian impedance
+// Force allocation
 // ------------------------------------------------------------
 
 void State_Gallop::allocateForces(
@@ -442,9 +453,6 @@ void State_Gallop::allocateForces(
         return;
     }
 
-    // QP returns ground-on-robot forces.
-    // Actuator foot forces use opposite sign.
-
     Vec34 force = -ground;
 
     Vec34 measuredFeet =
@@ -452,9 +460,6 @@ void State_Gallop::allocateForces(
 
     Vec34 measuredVel =
         _ctrlComp->estimator->getFeetVel();
-
-    // Swing Cartesian impedance.
-    // Also active during gallop flight.
 
     for (int i = 0; i < 4; ++i) {
 
@@ -471,10 +476,7 @@ void State_Gallop::allocateForces(
         return;
     }
 
-    // Cartesian force to joint torque.
-
-    const Vec34 forceBody =
-        _R.transpose() * force;
+    const Vec34 forceBody = _R.transpose() * force;
 
     for (int i = 0; i < 4; ++i) {
 
@@ -517,8 +519,8 @@ void State_Gallop::jointTargets() {
             yz = .38;
         }
 
-        double maxX =
-            std::sqrt(.385 * .385 - yz * yz);
+        const double maxX =
+            sqrt(.385 * .385 - yz * yz);
 
         if (std::abs(h(0)) > maxX)
             h(0) = clip(h(0), -maxX, maxX);
@@ -558,7 +560,7 @@ void State_Gallop::jointTargets() {
 
     for (int i = 0; i < 12; ++i) {
 
-        int j = i % 3;
+        const int j = i % 3;
 
         const double lower[] = {
             -.863, -.686, -2.818
@@ -618,12 +620,10 @@ void State_Gallop::run() {
         return;
     }
 
-    // User velocity command.
-
     const Vec3 targetCommand =
         _R0 * Vec3(
-            invNormalize(_lowState->userValue.ly, -.4, .4),
-            -invNormalize(_lowState->userValue.lx, -.3, .3),
+            invNormalize(_lowState->userValue.ly, -.7, .7),
+            -invNormalize(_lowState->userValue.lx, -.5, .5),
             0
         );
 
@@ -631,15 +631,14 @@ void State_Gallop::run() {
 
         _command(i) += clip(
             targetCommand(i) - _command(i),
-            -.3 * _dt,
-            .3 * _dt
+            -.5 * _dt,
+            .5 * _dt
         );
     }
 
     _requested =
-        _requested || targetCommand.head<2>().norm() > .03;
-
-    // Control pipeline.
+        _requested ||
+        targetCommand.head<2>().norm() > .03;
 
     footTrajectory();
 
@@ -681,7 +680,7 @@ void State_Gallop::applyJointControl() {
 
     for (int i = 0; i < 12; ++i) {
 
-        bool swing =
+        const bool swing =
             !(*_ctrlComp->contact)(i / 3);
 
         _tau(i) +=
@@ -751,4 +750,50 @@ void State_Gallop::fail(const char *stage) {
         m.Kp = 0;
         m.Kd = 8;
     }
+}
+
+// ------------------------------------------------------------
+// Independent right-lead rotary-gallop scheduler
+// ------------------------------------------------------------
+
+void State_Gallop::updateRotaryGallopPhase()
+{
+    const double t = std::fmod(_phaseTime, _period);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const double touchdown = _bias(i);
+        const double stanceEnd = touchdown + _stanceFraction(i);
+        const double stance = _stanceFraction(i);
+        const double swing = 1.0 - stance;
+
+        // Time since this leg's most recent touchdown.
+        double cycle =
+            t / _period - touchdown;
+
+        cycle -= std::floor(cycle);
+
+        if (cycle < stance)
+        {
+            // Stance phase.
+            (*_ctrlComp->contact)(i) = 1;
+
+            (*_ctrlComp->phase)(i) =
+                cycle / stance;
+        }
+        else
+        {
+            // Swing phase.
+            (*_ctrlComp->contact)(i) = 0;
+
+            (*_ctrlComp->phase)(i) =
+                (cycle - stance) / swing;
+        }
+    }
+}
+
+double smoothStep(double x)
+{
+    x = clip(x, 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
 }
