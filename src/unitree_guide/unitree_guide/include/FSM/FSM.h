@@ -10,7 +10,11 @@
 #include "FSM/State_Passive.h"
 #include "FSM/State_FreeStand.h"
 #include "FSM/State_Trotting.h"
+#ifdef COMPILE_WITH_SIMULATION
+#include "FSM/simulation/State_Canter.h"
+#else
 #include "FSM/State_Canter.h"
+#endif
 #include "FSM/State_Gallop.h"
 #include "FSM/State_BalanceTest.h"
 #include "FSM/State_SwingTest.h"

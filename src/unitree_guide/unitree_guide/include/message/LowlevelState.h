@@ -4,6 +4,8 @@
 #ifndef LOWLEVELSTATE_HPP
 #define LOWLEVELSTATE_HPP
 
+#include <array>
+#include <cstdint>
 #include <iostream>
 #include "common/mathTypes.h"
 #include "common/mathTools.h"
@@ -72,6 +74,11 @@ struct LowlevelState
     MotorState motorState[12];
     UserCommand userCmd;
     UserValue userValue;
+    std::array<int16_t, 4> go1FootForce{};
+    std::array<int16_t, 4> go1FootForceEstimate{};
+    uint32_t go1FeedbackTick = 0;
+    bool go1FeedbackAvailable = false;
+    bool go1FeedbackFresh = false;
 
     Vec34 getQ(){
         Vec34 qLegs;

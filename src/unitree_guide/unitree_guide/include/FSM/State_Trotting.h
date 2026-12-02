@@ -7,6 +7,9 @@
 #include "FSM/FSMState.h"
 #include "Gait/GaitGenerator.h"
 #include "control/BalanceCtrl.h"
+#include <array>
+#include <string>
+#include <vector>
 
 class State_Trotting : public FSMState{
 public:
@@ -24,6 +27,13 @@ private:
     virtual void getUserCmd();
     void calcBalanceKp();
     bool checkStepOrNot();
+    void recordDiagnostic();
+    std::string _diagnosticPath;
+    std::vector<std::array<double, 38>> _diagnosticRows;
+    size_t _diagnosticCount = 0;
+    long long _diagnosticStart = 0;
+    long long _diagnosticPrevious = 0;
+    unsigned int _diagnosticSegment = 0;
 
     GaitGenerator *_gait;
     Estimator *_est;

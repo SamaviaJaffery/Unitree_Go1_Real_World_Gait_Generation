@@ -8,7 +8,8 @@
 bool ContactForceOptimizer::allocate(const Vec34 &feetFromCom, const VecInt4 &contact,
                                      const std::array<Mat3, 4> &forceToTorque,
                                      const Vec3 &effortLimits, const Vec6 &weights,
-                                     const Vec6 &requested, Vec34 &ground) {
+                                     const Vec6 &requested, Vec34 &ground, const Vec4 &normalForceCaps,
+                                     const Vec4 &normalForceFloors, const TorqueBounds *torqueBounds) {
     ground.setZero();
     Eigen::Matrix<double, 6, 12> A;
     for (int i = 0; i < 4; ++i) {
@@ -57,15 +58,18 @@ bool ContactForceOptimizer::allocate(const Vec34 &feetFromCom, const VecInt4 &co
                 ++k;
             }
             CI[3 * leg + 2][k] = 1;
-            ci[k++] = -5;
+            ci[k++] = -normalForceFloors(leg);
             CI[3 * leg + 2][k] = -1;
-            ci[k++] = 180;
+            ci[k++] = normalForceCaps(leg);
             const Mat3 &JT = forceToTorque[leg];
             for (int a = 0; a < 3; ++a)
                 for (int sign : {-1, 1}) {
                     for (int j = 0; j < 3; ++j)
                         CI[3 * leg + j][k] = sign * JT(a, j);
-                    ci[k] = .8 * effortLimits(a);
+                    // Ground reaction contributes -JT*f to the motor command.
+                    ci[k] = torqueBounds
+                                ? (sign > 0 ? torqueBounds->upper(a, leg) : -torqueBounds->lower(a, leg))
+                                : .8 * effortLimits(a);
                     ++k;
                 }
         }

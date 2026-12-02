@@ -4,7 +4,8 @@
 #include "FSM/State_Trotting.h"
 #include <iomanip>
 #include <cstdlib>
-#include <string>
+#include <fstream>
+#include "common/timeMarker.h"
 
 State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
              :FSMState(ctrlComp, FSMStateName::TROTTING, "trotting"), 
@@ -12,6 +13,17 @@ State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
               _contact(ctrlComp->contact), _robModel(ctrlComp->robotModel), 
               _balCtrl(ctrlComp->balCtrl){
     _gait = new GaitGenerator(ctrlComp);
+
+    const char *diagnosticPath = std::getenv("GO1_DIAGNOSTIC_CSV");
+    const char *gait = std::getenv("GO1_GAIT");
+    if (diagnosticPath && diagnosticPath[0] && !(gait && std::string(gait) == "canter")) {
+        _diagnosticPath = diagnosticPath;
+        // Allocate and touch the buffer before control starts. Write after shutdown.
+        _diagnosticRows.resize(60000);
+        _diagnosticStart = getSystemTime();
+        std::cout << "Trot diagnostics enabled: first 60000 trot samples, saved on Ctrl+C to "
+                  << _diagnosticPath << std::endl;
+    }
 
     _gaitHeight = 0.08;
 
@@ -47,10 +59,40 @@ State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
 }
 
 State_Trotting::~State_Trotting(){
+    if (!_diagnosticPath.empty()) {
+        std::ofstream output(_diagnosticPath);
+        output << "elapsed_s,trot_segment,sample_interval_ms,lx_deadzone,ly_deadzone,rx_deadzone,"
+                  "vx_request_body,vy_request_body,yaw_rate_command,yaw_target,yaw_measured,gyro_z_global,"
+                  "px_est_world,py_est_world,pz_est_world,px_target_world,py_target_world,pz_target_world,"
+                  "vx_est_world,vy_est_world,vz_est_world,vx_command_world,vy_command_world,vz_command_world,"
+                  "px_error_world,py_error_world,pz_error_world,vx_error_world,vy_error_world,vz_error_world,"
+                  "contact_FR,contact_FL,contact_RR,contact_RL,phase_FR,phase_FL,phase_RR,phase_RL\n";
+        output << std::setprecision(12);
+        for (size_t row = 0; row < _diagnosticCount; ++row) {
+            for (size_t column = 0; column < _diagnosticRows[row].size(); ++column) {
+                if (column) output << ',';
+                output << _diagnosticRows[row][column];
+            }
+            output << '\n';
+        }
+        output.close();
+        if (output.fail()) {
+            std::cerr << "Failed to save trot diagnostics to " << _diagnosticPath << std::endl;
+        } else {
+            std::cout << "Saved " << _diagnosticCount << " trot diagnostic samples to "
+                      << _diagnosticPath << std::endl;
+            if (_diagnosticCount == _diagnosticRows.size()) {
+                std::cout << "Diagnostic buffer filled; later samples were omitted." << std::endl;
+            }
+        }
+    }
+
     delete _gait;
 }
 
 void State_Trotting::enter(){
+    _diagnosticPrevious = 0;
+    ++_diagnosticSegment;
     _pcd = _est->getPosition();
     _pcd(2) = -_robModel->getFeetPosIdeal()(2, 0);
     _vCmdBody.setZero();
@@ -122,6 +164,25 @@ void State_Trotting::run(){
             _lowCmd->setStableGain(i);
         }
     }
+
+    recordDiagnostic();
+}
+
+void State_Trotting::recordDiagnostic(){
+    if (_diagnosticCount >= _diagnosticRows.size()) return;
+    const long long now = getSystemTime();
+    const double interval = _diagnosticPrevious ? (now - _diagnosticPrevious) * 0.001 : 0.0;
+    _diagnosticPrevious = now;
+    _diagnosticRows[_diagnosticCount++] = {{
+        (now - _diagnosticStart) * 0.000001, static_cast<double>(_diagnosticSegment), interval,
+        _userValue.lx, _userValue.ly, _userValue.rx,
+        _vCmdBody(0), _vCmdBody(1), _dYawCmd, _yawCmd, _yaw, _lowState->getGyroGlobal()(2),
+        _posBody(0), _posBody(1), _posBody(2), _pcd(0), _pcd(1), _pcd(2),
+        _velBody(0), _velBody(1), _velBody(2), _vCmdGlobal(0), _vCmdGlobal(1), _vCmdGlobal(2),
+        _posError(0), _posError(1), _posError(2), _velError(0), _velError(1), _velError(2),
+        double((*_contact)(0)), double((*_contact)(1)), double((*_contact)(2)), double((*_contact)(3)),
+        (*_phase)(0), (*_phase)(1), (*_phase)(2), (*_phase)(3)
+    }};
 }
 
 bool State_Trotting::checkStepOrNot(){

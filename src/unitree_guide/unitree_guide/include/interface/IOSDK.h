@@ -6,6 +6,9 @@
 
 #include "interface/IOInterface.h"
 #include "unitree_legged_sdk/unitree_legged_sdk.h"
+#ifdef ROBOT_TYPE_Go1
+#include "interface/Go1ImuWatchdog.h"
+#endif
 
 #ifdef COMPILE_WITH_MOVE_BASE
     #include <ros/ros.h>
@@ -25,6 +28,11 @@ UNITREE_LEGGED_SDK::UDP _udp;
 UNITREE_LEGGED_SDK::Safety _safe;
 UNITREE_LEGGED_SDK::LowCmd _lowCmd;
 UNITREE_LEGGED_SDK::LowState _lowState;
+#ifdef ROBOT_TYPE_Go1
+Go1ImuWatchdog _imuWatchdog;
+bool _watchCanter = false;
+bool _reportedReady = false;
+#endif
 
 #ifdef COMPILE_WITH_MOVE_BASE
     ros::NodeHandle _nh;

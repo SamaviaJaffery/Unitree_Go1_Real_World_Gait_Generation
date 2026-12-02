@@ -2,6 +2,8 @@
  Copyright (c) 2020-2023, Unitree Robotics.Co.Ltd. All rights reserved.
 ***********************************************************************/
 #include <iostream>
+#include <cstdlib>
+#include <cstring>
 #include "FSM/State_FixedStand.h"
 
 State_FixedStand::State_FixedStand(CtrlComponents *ctrlComp)
@@ -45,6 +47,10 @@ FSMStateName State_FixedStand::checkChange(){
         return FSMStateName::FREESTAND;
     }
     else if(_lowState->userCmd == UserCommand::START){
+#if defined(COMPILE_WITH_REAL_ROBOT) && defined(ROBOT_TYPE_Go1)
+        const char *gait = std::getenv("GO1_GAIT");
+        if (gait && std::strcmp(gait, "canter") == 0) return FSMStateName::CANTER;
+#endif
         return FSMStateName::TROTTING;
     }
 #ifdef COMPILE_WITH_SIMULATION

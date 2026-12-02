@@ -2,7 +2,7 @@
 
 A ROS Noetic workspace for running Unitree Go1 locomotion in Gazebo Classic, built on Unitree's `unitree_guide`. Use it to stand the simulated robot, drive it with the keyboard, and explore trot, experimental three-beat canter, and gallop.
 
-**The canter and gallop controllers are simulation-only.** Gazebo results are not hardware validation. Do not deploy them on a physical Go1 without a separate hardware-validation and rig-testing process.
+**Gallop runs in simulation.** Canter also has an experimental Go1 Ethernet mode for supported hardware testing. Gazebo results do not validate it on hardware.
 
 ## Available gaits
 
@@ -195,6 +195,12 @@ rosservice call /gazebo/unpause_physics "{}"
 ```
 
 Pausing also stops simulation time. Keyboard-driven state changes may not complete while the control loop is waiting for the simulation clock to advance.
+
+## Go1 Ethernet diagnostic launch
+
+With the robot supported and in low-level mode, run `./diagnostics/run_go1_diagnostic.sh canter` from the workspace root. Use **L2 + A** for fixed stand and **START** to select canter. Stick input starts the gait. **L2 + B** requests passive damping. Press **Ctrl+C** to save the CSV and console log under `diagnostics/recordings/`. Running the launcher without a gait argument selects trot.
+
+When a canter run ends, the launcher saves an overview and joint-speed PNG beside the CSV. If the run logged a fault, it also saves a close-up of the fastest joint's speed and torque around the last fault. The plotter uses Python 3, NumPy, and Matplotlib. Run `python3 diagnostics/plot_go1_canter.py path/to/recording.csv` to plot an existing recording.
 
 ## Where to find things
 

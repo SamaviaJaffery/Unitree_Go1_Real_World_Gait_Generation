@@ -28,13 +28,14 @@ void GaitGenerator::restart(){
     _vxyGoal.setZero();
 }
 
-void GaitGenerator::run(Vec34 &feetPos, Vec34 &feetVel){
+void GaitGenerator::run(Vec34 &feetPos, Vec34 &feetVel, bool fixSwingEndpoints){
     if(_firstRun){
         _startP = _est->getFeetPos();
-        _firstRun = false;
     }
 
     for(int i(0); i<4; ++i){
+        if (_firstRun || !fixSwingEndpoints || (*_contact)(i) == 1)
+            _swingEndpointsFixed[i] = false;
         if((*_contact)(i) == 1){
             if((*_phase)(i) < 0.5){
                 _startP.col(i) = _est->getFootPos(i);
@@ -43,13 +44,18 @@ void GaitGenerator::run(Vec34 &feetPos, Vec34 &feetVel){
             feetVel.col(i).setZero();
         }
         else{
-            _endP.col(i) = _feetCal->calFootPos(i, _vxyGoal, _dYawGoal, (*_phase)(i));
+            if (!_swingEndpointsFixed[i]) {
+                if (fixSwingEndpoints) _startP.col(i) = _est->getFootPos(i);
+                _endP.col(i) = _feetCal->calFootPos(i, _vxyGoal, _dYawGoal, (*_phase)(i));
+                _swingEndpointsFixed[i] = fixSwingEndpoints;
+            }
 
             feetPos.col(i) = getFootPos(i);
             feetVel.col(i) = getFootVel(i);
         }
     }
     _pastP = feetPos;
+    _firstRun = false;
     _phasePast = *_phase;
 }
 

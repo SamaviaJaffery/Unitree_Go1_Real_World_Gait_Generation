@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 WirelessHandle::WirelessHandle(){
+    userCmd = UserCommand::NONE;
 }
 
 void WirelessHandle::receiveHandle(UNITREE_LEGGED_SDK::LowState *lowState){

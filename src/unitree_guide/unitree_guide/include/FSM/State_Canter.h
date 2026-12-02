@@ -1,15 +1,19 @@
 /**********************************************************************
  Copyright (c) 2020-2023, Unitree Robotics.Co.Ltd. All rights reserved.
- Simulation-only canter controller extensions.
+ Experimental canter controller extensions.
 ***********************************************************************/
 #ifndef CANTER_H
 #define CANTER_H
 
 #include "FSM/FSMState.h"
 #include "control/ContactForceOptimizer.h"
+#include "Gait/CanterStartupSupport.h"
+#include "Gait/CanterSupportTransfer.h"
 #include "Gait/GaitGenerator.h"
+#include <string>
+#include <vector>
 
-// Experimental simulation controller. Other states retain their original controller.
+// Experimental canter controller.
 class State_Canter : public FSMState {
 
   public:
@@ -19,18 +23,28 @@ class State_Canter : public FSMState {
     void run() override;
     void exit() override;
     FSMStateName checkChange() override;
-#ifdef COMPILE_WITH_SIMULATION
     void updateCanterWave();
-#endif
 
 private:
     void fail(const char *stage);
     void footTrajectory();
+    double startupUnloadBlend(int leg) const;
+    void updateSupportTransfer();
+    void beginHardwareCycle();
+    bool readyForNextHardwareCycle();
     Vec6 bodyWrench();
     void allocateForces(const Vec6 &wrench);
     void jointTargets();
     void applyJointControl();
     void updateComState();
+    void recordDiagnostic();
+    std::string _diagnosticPath;
+    std::vector<std::array<double, 143>> _diagnosticRows;
+    size_t _diagnosticCount = 0;
+    long long _diagnosticStart = 0, _diagnosticPrevious = 0;
+    unsigned int _diagnosticSegment = 0;
+    Vec4 _allocatedSupportForceZ = Vec4::Zero();
+    bool _supportForceAllocated = false;
 
     Vec3 _comBody = Vec3::Zero();
     Vec3 _comPosition = Vec3::Zero(), _comVelocity = Vec3::Zero();
@@ -38,15 +52,31 @@ private:
     double _mass = 12;
     
     enum class Stage { Waiting, Settling, Running };
+    bool hardware() const { return _ctrlComp->ctrlPlatform == CtrlPlatform::REALROBOT; }
     bool active() const { return _stage == Stage::Running; }
     Stage _stage = Stage::Waiting;
     bool _fault = false, _requested = false;
     long long _lastTick = 0, _stageEpoch = 0;
     double _dt = .002, _phaseTime = 0;
+    CanterStartupSupport _startupSupport;
+    LowlevelCmd _standCommand;
+    double _torqueBlend = 0, _settledTime = 0;
+    Vec4 _unloadStartForceZ = Vec4::Zero();
+    Vec34 _unloadStartFeet = Vec34::Zero();
+    double _rearRightForceAtTouchdown = 5;
+    CanterSupportTransfer _supportTransfer;
+    bool _frontLeftSupportFeasible = false;
+    bool _transferBodyStable = false;
+    bool _transferRearTargetHeld = false;
+    double _repeatStableTime = 0.;
+    Vec4 _transferStartForceZ = Vec4::Zero();
+    Vec34 _transferStartFeet = Vec34::Zero();
+    Vec3 _transferRearTarget = Vec3::Zero();
 
-    // Same working parameters. Leg order throughout: FR, FL, RR, RL.
-    const double _period = .24, _duty = .52, _lead = .30;
+    // Leg order throughout: FR, FL, RR, RL.
+    const double _period, _duty = .52, _lead = .30;
     const double _height = .34, _clearance = .024;
+    bool _trial80mm = false;
     Vec4 _bias = Vec4(.15, .30, 0, .15);
     // Dedicated durations for the reused trajectory planner; shared gait timing is untouched.
     WaveGenerator _gaitWave;
@@ -62,5 +92,6 @@ private:
     std::array<Mat3, 4> _jacobians;
     ContactForceOptimizer _optimizer;
     Vec12 _tau = Vec12::Zero(), _qGoal = Vec12::Zero(), _qdGoal = Vec12::Zero();
+    Vec12 _rawQdGoal = Vec12::Zero();
 };
 #endif

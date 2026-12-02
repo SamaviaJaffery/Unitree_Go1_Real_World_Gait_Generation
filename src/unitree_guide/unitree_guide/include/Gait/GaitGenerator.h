@@ -19,7 +19,7 @@ public:
     GaitGenerator(CtrlComponents *ctrlComp, WaveGenerator *waveGen);
     ~GaitGenerator();
     void setGait(Vec2 vxyGoalGlobal, float dYawGoal, float gaitHeight);
-    void run(Vec34 &feetPos, Vec34 &feetVel);
+    void run(Vec34 &feetPos, Vec34 &feetVel, bool fixSwingEndpoints = false);
     Vec3 getFootPos(int i);
     Vec3 getFootVel(int i);
     void restart();
@@ -41,6 +41,7 @@ private:
     VecInt4 *_contact;
     Vec34 _startP, _endP, _idealP, _pastP;
     bool _firstRun;
+    bool _swingEndpointsFixed[4]{};
 
 #ifdef COMPILE_DEBUG
     PyPlot _testGaitPlot;

@@ -4,6 +4,7 @@
 #include <iostream>
 #include <unistd.h>
 #include <csignal>
+#include <cstring>
 #include <sched.h>
 #include <cstdlib>
 #include <string>
@@ -23,6 +24,10 @@
 #endif // COMPILE_WITH_ROS
 
 bool running = true;
+
+#if defined(COMPILE_WITH_REAL_ROBOT) && defined(ROBOT_TYPE_Go1)
+int runGo1FootForceDiagnostic(const char *path);
+#endif
 
 // over watch the ctrl+c command
 void ShutDown(int sig)
@@ -44,10 +49,20 @@ void setProcessScheduler()
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "--passive-foot-forces") == 0) {
+#if defined(COMPILE_WITH_REAL_ROBOT) && defined(ROBOT_TYPE_Go1)
+        if (argc == 3) return runGo1FootForceDiagnostic(argv[2]);
+        std::cerr << "Usage: junior_ctrl --passive-foot-forces OUTPUT.csv\n";
+#else
+        std::cerr << "The foot force diagnostic requires the Go1 hardware build.\n";
+#endif
+        return 2;
+    }
+
     const char *gaitSetting = std::getenv("GO1_GAIT");
     const std::string gait = gaitSetting ? gaitSetting : "trot";
-    if (gait != "walk" && gait != "trot") {
-        std::cerr << "GO1_GAIT must be walk or trot." << std::endl;
+    if (gait != "walk" && gait != "trot" && gait != "canter") {
+        std::cerr << "GO1_GAIT must be walk, trot or canter." << std::endl;
         return 1;
     }
 

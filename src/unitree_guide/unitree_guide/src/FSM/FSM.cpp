@@ -37,29 +37,17 @@ void FSM::initialize(){
 void FSM::run(){
     _startTime = getSystemTime();
     _ctrlComp->sendRecv();
+    if (_currentState->_stateName == FSMStateName::CANTER) {
+        _stateList.canter->updateCanterWave();
+    }
 #ifdef COMPILE_WITH_SIMULATION
-
-if (_currentState->_stateName == FSMStateName::CANTER) {
-
-    _stateList.canter->updateCanterWave();
-
-}
-else if (_currentState->_stateName == FSMStateName::GALLOP) {
-
-    _stateList.gallop->updateGallopWave();
-
-}
-else {
-
-    _ctrlComp->runWaveGen();
-
-}
-
-#else
-
-_ctrlComp->runWaveGen();
-
+    else if (_currentState->_stateName == FSMStateName::GALLOP) {
+        _stateList.gallop->updateGallopWave();
+    }
 #endif
+    else {
+        _ctrlComp->runWaveGen();
+    }
     _ctrlComp->estimator->run();
     if(!checkSafty()){
         _ctrlComp->ioInter->setPassive();

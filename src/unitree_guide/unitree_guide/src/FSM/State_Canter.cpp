@@ -1,6 +1,6 @@
 /**********************************************************************
  Copyright (c) 2020-2023, Unitree Robotics.Co.Ltd. All rights reserved.
- Simulation-only canter controller extensions.
+ Experimental canter controller extensions.
 ***********************************************************************/
 #include "FSM/State_Canter.h"
 // QuadProg++ is included transitively by CtrlComponents.
@@ -9,8 +9,14 @@
 #endif
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <limits>
 
 namespace {
+constexpr double jointSpeedLimit = 12.;
+constexpr double startupPreLift = .006;
 double clip(double x, double lo, double hi) { return std::max(lo, std::min(hi, x)); }
 Vec3 hip(int i) { return Vec3(i < 2 ? .1881 : -.1881, i % 2 ? .04675 : -.04675, 0); }
 Vec3 limits() { return Vec3(23.7, 23.7, 35.55); }
@@ -18,20 +24,72 @@ Vec3 limits() { return Vec3(23.7, 23.7, 35.55); }
 
 State_Canter::State_Canter(CtrlComponents *c)
     : FSMState(c, FSMStateName::CANTER, "canter"),
-      _gaitWave(_period, _duty, _bias), _gait(c, &_gaitWave) {}
+      _period(c->ctrlPlatform == CtrlPlatform::REALROBOT ? .45 : .24),
+      _gaitWave(_period, _duty, _bias), _gait(c, &_gaitWave) {
+    const char *gait = std::getenv("GO1_GAIT");
+    const char *path = std::getenv("GO1_DIAGNOSTIC_CSV");
+    const char *trial = std::getenv("GO1_CANTER_TRIAL");
+    _trial80mm = hardware() && trial && std::string(trial) == "--80mm";
+    if (_trial80mm) std::cout << "Canter first swing clearance trial: 80 mm" << std::endl;
+    if (gait && std::string(gait) == "canter" && path && path[0]) {
+        _diagnosticPath = path;
+        _diagnosticRows.resize(60000);
+        _diagnosticStart = getSystemTime();
+    }
+}
 
-State_Canter::~State_Canter() = default;
+State_Canter::~State_Canter() {
+    if (_diagnosticPath.empty()) return;
+    std::ofstream output(_diagnosticPath);
+    output << "elapsed_s,segment,sample_interval_ms,stage,fault,lx_deadzone,ly_deadzone,rx_deadzone,"
+              "vx_command_world,vy_command_world,com_x,com_y,com_z,com_vx,com_vy,com_vz,"
+              "reference_x,reference_y,reference_z,yaw,gyro_z,roll,pitch,"
+              "contact_FR,contact_FL,contact_RR,contact_RL,phase_FR,phase_FL,phase_RR,phase_RL";
+    for (const char *prefix : {"tau_command_", "q_measured_", "dq_measured_", "tau_estimated_"}) {
+        for (int i = 0; i < 12; ++i) output << ',' << prefix << i;
+    }
+    for (const char *prefix : {"foot_force_raw_", "foot_force_estimated_raw_", "support_force_z_command_"}) {
+        for (const char *leg : {"FR", "FL", "RR", "RL"}) output << ',' << prefix << leg;
+    }
+    output << ",go1_feedback_tick,go1_feedback_fresh,startup_handoff_state,torque_blend,startup_unload_fraction"
+           << ",foot_y_target_world_FR,foot_z_target_world_FR,foot_y_estimated_world_FR,foot_z_estimated_world_FR";
+    for (const char *prefix : {"dq_raw_target_", "dq_command_", "kd_command_"}) {
+        for (int i = 0; i < 12; ++i) output << ',' << prefix << i;
+    }
+    output << ",holding_last_support,support_transfer_state,support_transfer_fraction,"
+              "front_left_support_feasible,support_transfer_succeeded,body_angular_speed,support_transfer_body_stable\n"
+           << std::setprecision(12);
+    for (size_t row = 0; row < _diagnosticCount; ++row) {
+        for (size_t column = 0; column < _diagnosticRows[row].size(); ++column) {
+            if (column) output << ',';
+            output << _diagnosticRows[row][column];
+        }
+        output << '\n';
+    }
+    output.close();
+    if (output.fail()) {
+        std::cerr << "Failed to save canter diagnostics to " << _diagnosticPath << std::endl;
+    } else {
+        std::cout << "Saved " << _diagnosticCount << " canter samples to " << _diagnosticPath << std::endl;
+    }
+}
 
 void State_Canter::enter() {
     _fault = _requested = false;
-#ifndef COMPILE_WITH_SIMULATION
-    fail("canter is simulation only");
-    return;
-#endif
+    _supportTransfer = CanterSupportTransfer{};
+    _frontLeftSupportFeasible = false;
+    _transferBodyStable = false;
+    _transferRearTargetHeld = false;
+    _repeatStableTime = 0.;
+    ++_diagnosticSegment;
+    _diagnosticPrevious = 0;
     _stage = Stage::Waiting;
+    _torqueBlend = _settledTime = 0;
+    _standCommand = *_lowCmd;
     _tau.setZero();
     _qGoal.setZero();
     _qdGoal.setZero();
+    _rawQdGoal.setZero();
     _optimizer.reset();
     _command.setZero();
     _position = _ctrlComp->estimator->getPosition();
@@ -44,6 +102,15 @@ void State_Canter::enter() {
     _inertia = _ctrlComp->robotModel->getRobInertial();
     updateComState();
     _reference = _comPosition;
+    if (hardware()) {
+        const Vec3 rpy = rotMatToRPY(_R);
+        if (!rpy.allFinite() || !_comPosition.allFinite() || !_comVelocity.allFinite() ||
+            _position(2) < .20 || _position(2) > .40 ||
+            rpy.head<2>().cwiseAbs().maxCoeff() > .175 || _comVelocity.norm() > .10) {
+            fail("Go1 must be upright and still before canter");
+            return;
+        }
+    }
     _feet = _ctrlComp->estimator->getFeetPos();
     _feetVel.setZero();
     _gait.restart();
@@ -67,22 +134,31 @@ FSMStateName State_Canter::checkChange() {
     if (_lowState->userCmd == UserCommand::L2_A) {
         // Hand back to fixed stand near the four-foot support window, not flight.
         double phase = std::fmod(_phaseTime, _period) / _period;
-        if (!active() || (_ctrlComp->contact->sum() == 4 && phase > .45))
+        if (!active() || (_supportTransfer.active()
+                             ? _supportTransfer.state() == CanterSupportTransfer::State::Holding
+                             : (_ctrlComp->contact->sum() == 4 && phase > .45)))
             return FSMStateName::FIXEDSTAND;
     }
     return FSMStateName::CANTER;
 }
 
-#ifdef COMPILE_WITH_SIMULATION
 void State_Canter::updateCanterWave() {
+    if (_fault) return;
     const long long now = getSystemTime();
     if (now < _lastTick) {
         fail("simulation clock reset; restart controller");
         return;
     }
-    _dt = clip((now - _lastTick) * 1e-6, .0002, .02);
+    const double interval = (now - _lastTick) * 1e-6;
+    if (hardware() && interval > .02) {
+        fail("control gap exceeds 20 ms");
+        return;
+    }
+    _dt = clip(interval, .0002, .02);
     _lastTick = now;
+#ifdef COMPILE_WITH_SIMULATION
     _ctrlComp->estimator->setSimulationDt(_dt);
+#endif
     if (_requested && _stage == Stage::Waiting) {
         _stageEpoch = now;
         _stage = Stage::Settling;
@@ -92,33 +168,227 @@ void State_Canter::updateCanterWave() {
     if (_stage == Stage::Waiting)
         return;
     if (_stage == Stage::Settling) {
-        if ((now - _stageEpoch) * 1e-6 < .4)
+        const double settlingTime = (now - _stageEpoch) * 1e-6;
+        if (hardware()) {
+            const double u = clip(settlingTime, 0, 1);
+            _torqueBlend = u*u*(3 - 2*u);
+            if (settlingTime >= 2.5) {
+                fail("Go1 did not settle during stand-to-torque transition");
+                return;
+            }
+            if (_torqueBlend < 1 || _settledTime < .10) return;
+        } else if (settlingTime < .4) {
             return;
+        }
+        if (hardware() && !_lowState->go1FeedbackAvailable) {
+            fail("Go1 foot-force feedback unavailable at canter startup");
+            return;
+        }
         _stage = Stage::Running;
         _stageEpoch = now;
-        _reference(2) = _height + (_R * _comBody)(2);
+        if (!hardware()) _reference(2) = _height + (_R * _comBody)(2);
+        if (hardware()) beginHardwareCycle();
+    } else if (hardware()) {
+        if (readyForNextHardwareCycle()) {
+            _reference.head<2>() = _comPosition.head<2>();
+            _command.setZero();
+            _gait.restart();
+            beginHardwareCycle();
+        }
+        const auto previous = _startupSupport.state();
+        _startupSupport.advance(interval, _lowState->go1FootForce,
+                                _lowState->go1FeedbackFresh, _lowState->go1FeedbackTick);
+        if (previous != CanterStartupSupport::State::Unloading &&
+            _startupSupport.state() == CanterStartupSupport::State::Unloading) {
+            _unloadStartForceZ = _allocatedSupportForceZ.cwiseMax(5);
+            _unloadStartFeet = _ctrlComp->estimator->getFeetPos();
+        }
+        if (previous == CanterStartupSupport::State::AwaitingLoad &&
+            _startupSupport.state() == CanterStartupSupport::State::Confirmed) {
+            _rearRightForceAtTouchdown = clip(_allocatedSupportForceZ(2), 5, 180);
+        }
     }
     // Left lead: RR at 0, FR+RL at 0.15T, FL at 0.30T; flight at 0.82T..T.
     // u is elapsed time since this leg's touchdown; phase is local to stance/swing.
-    _phaseTime = (now - _stageEpoch) * 1e-6;
-    WaveGenerator::sampleContactPhase(_phaseTime, _period, _duty, _bias,
-                                      *_ctrlComp->phase, *_ctrlComp->contact, true);
+    _phaseTime = hardware() ? _startupSupport.phase() : (now - _stageEpoch) * 1e-6;
+    // Sample on the touchdown side of exact phase boundaries despite roundoff.
+    const double sampleTime = _phaseTime + (hardware() ? 1e-9 : 0);
+    WaveGenerator::sampleContactPhase(sampleTime, _period, _duty, _bias,
+                                      *_ctrlComp->phase, *_ctrlComp->contact, !hardware());
+    if (hardware()) {
+        const auto handoff = _startupSupport.state();
+        const bool timedOut = handoff == CanterStartupSupport::State::TimedOut;
+        const bool unloadTimedOut = handoff == CanterStartupSupport::State::UnloadTimedOut;
+        if (_startupSupport.retainingRightRear()) {
+            (*_ctrlComp->contact)(2) = 1;
+            (*_ctrlComp->phase)(2) = .5;
+        }
+        // Keep the front left planted until it rejoins at its next nominal touchdown.
+        if (_phaseTime < (1 + _lead) * _period) {
+            (*_ctrlComp->contact)(1) = 1;
+            (*_ctrlComp->phase)(1) = .5;
+        }
+        if (handoff == CanterStartupSupport::State::Unloading || unloadTimedOut) {
+            for (int leg : {0, 3}) {
+                (*_ctrlComp->contact)(leg) = 1;
+                (*_ctrlComp->phase)(leg) = .5;
+            }
+        }
+        if (handoff == CanterStartupSupport::State::AwaitingLoad || timedOut) {
+            for (int leg : {0, 3}) {
+                (*_ctrlComp->contact)(leg) = 0;
+                (*_ctrlComp->phase)(leg) = 1;
+            }
+        }
+        if (timedOut) fail("canter startup touchdown load not confirmed");
+        if (unloadTimedOut) fail("canter startup liftoff load did not clear");
+        if (_fault) return;
+
+        updateSupportTransfer();
+    }
 }
-#endif
+
+void State_Canter::beginHardwareCycle() {
+    // Restart at the front-left touchdown with all feet planted.
+    _supportTransfer = CanterSupportTransfer{};
+    _frontLeftSupportFeasible = false;
+    _transferBodyStable = false;
+    _transferRearTargetHeld = false;
+    _repeatStableTime = 0.;
+    _startupSupport.begin(_lead * _period, (_bias(0) + _duty) * _period,
+                          (1 + _bias(0)) * _period, _lowState->go1FootForce,
+                          _lowState->go1FeedbackTick);
+}
+
+bool State_Canter::readyForNextHardwareCycle() {
+    if (!_supportTransfer.cycleComplete()) return false;
+    const auto &stick = _lowState->userValue;
+    const auto &load = _lowState->go1FootForce;
+    const bool ready = _lowState->userCmd != UserCommand::L2_A &&
+                       _lowState->userCmd != UserCommand::L2_B &&
+                       std::hypot(.4 * stick.ly, .3 * stick.lx) > .03 &&
+                       _lowState->go1FeedbackAvailable && _lowState->go1FeedbackFresh &&
+                       load[0] > 93 && load[1] > 108 && load[2] > 108 && load[3] > 108 &&
+                       _transferBodyStable && _comVelocity.norm() <= .10;
+    _repeatStableTime = ready ? _repeatStableTime + _dt : 0.;
+    return _repeatStableTime >= .10;
+}
+
+void State_Canter::updateSupportTransfer() {
+    using TransferState = CanterSupportTransfer::State;
+    const auto tick = _lowState->go1FeedbackTick;
+    if (!_supportTransfer.active()) {
+        if (_startupSupport.state() != CanterStartupSupport::State::Confirmed ||
+            _phaseTime < (1 + _bias(0) + _duty) * _period)
+            return;
+        _supportTransfer.begin(tick);
+        _reference.head<2>() = _comPosition.head<2>();
+    }
+
+    const bool atRearRightTouchdown = _phaseTime >= 2 * _period;
+    const bool wasLanded = _supportTransfer.rearRightLanded();
+    const auto previous = _supportTransfer.state();
+    const Vec3 rpy = rotMatToRPY(_lowState->getRotMat());
+    _transferBodyStable = std::abs(_comPosition(2) - _reference(2)) <= .03 &&
+                          std::abs(_comVelocity(2)) <= .15 &&
+                          rpy.head<2>().cwiseAbs().maxCoeff() <= .12 &&
+                          _lowState->getGyro().norm() <= .6;
+    _supportTransfer.advance(_dt, atRearRightTouchdown, _lowState->go1FootForce,
+                             _lowState->go1FeedbackFresh && _lowState->go1FeedbackAvailable,
+                             tick, _transferBodyStable,
+                             _frontLeftSupportFeasible, _gaitWave.getTswing());
+    if (previous != TransferState::Unloading && _supportTransfer.state() == TransferState::Unloading) {
+        _transferStartForceZ = _allocatedSupportForceZ.cwiseMax(5);
+        _transferStartFeet = _ctrlComp->estimator->getFeetPos();
+    }
+    if (previous != TransferState::Holding && _supportTransfer.state() == TransferState::Holding)
+        std::cout << (_supportTransfer.cycleComplete() ? "Canter supported cycle complete"
+                                                       : "Canter load transfer held or aborted")
+                  << std::endl;
+
+    for (int leg : {0, 1, 3}) {
+        (*_ctrlComp->contact)(leg) = 1;
+        (*_ctrlComp->phase)(leg) = .5;
+    }
+    if (_supportTransfer.frontLeftSwinging()) {
+        (*_ctrlComp->contact)(1) = 0;
+        (*_ctrlComp->phase)(1) = _supportTransfer.frontLeftPhase(_gaitWave.getTswing());
+    } else if (previous == TransferState::FrontLeftLanding) {
+        (*_ctrlComp->phase)(1) = 0.;  // Anchor stance at the measured touchdown.
+    }
+    if (_supportTransfer.state() == TransferState::FrontLeftTimedOut)
+        fail("canter front-left touchdown load not confirmed");
+
+    if (_supportTransfer.rearRightLanded()) {
+        (*_ctrlComp->contact)(2) = 1;
+        (*_ctrlComp->phase)(2) = wasLanded ? .5 : 0.;
+    } else if (atRearRightTouchdown) {
+        (*_ctrlComp->contact)(2) = 0;
+        (*_ctrlComp->phase)(2) = 1.;
+    }
+}
+
+double State_Canter::startupUnloadBlend(int leg) const {
+    if (_supportTransfer.active() && (leg == 0 || leg == 3))
+        return _supportTransfer.unloadFraction();
+    if (hardware() && active() && (leg == 0 || leg == 3) &&
+        _startupSupport.state() == CanterStartupSupport::State::Unloading)
+        return _startupSupport.unloadFraction();
+    return 0.;
+}
 
 void State_Canter::footTrajectory() {
+    const bool firstSwing = hardware() && active() && _startupSupport.retainingRightRear();
     _gait.setGait(_command.head<2>(), 0, _clearance);
-    _gait.run(_feet, _feetVel);
+    _gait.run(_feet, _feetVel, firstSwing || _supportTransfer.frontLeftSwinging());
+    if (_supportTransfer.active() && !_supportTransfer.rearRightLanded() &&
+        _phaseTime >= 2 * _period) {
+        if (!_transferRearTargetHeld) {
+            _transferRearTarget = _feet.col(2);
+            _transferRearTargetHeld = true;
+        }
+        _feet.col(2) = _transferRearTarget;
+        _feetVel.col(2).setZero();
+    }
+    if (_supportTransfer.unloadFraction() > 0.) {
+        for (int leg : {0, 3}) {
+            _feet.col(leg) = _transferStartFeet.col(leg);
+            _feet(2, leg) += startupPreLift * _supportTransfer.unloadFraction();
+            _feetVel.col(leg).setZero();
+            _feetVel(2, leg) = startupPreLift * _supportTransfer.unloadRate();
+        }
+    }
+    if (!firstSwing) return;
+
+    const bool unloading = _startupSupport.state() == CanterStartupSupport::State::Unloading;
+    for (int leg : {0, 3}) {
+        if (!unloading && (*_ctrlComp->contact)(leg)) continue;
+        if (unloading) {
+            _feet.col(leg) = _unloadStartFeet.col(leg);
+            _feetVel.col(leg).setZero();
+            _feet(2, leg) += startupPreLift * _startupSupport.unloadFraction();
+            _feetVel(2, leg) = startupPreLift * _startupSupport.unloadRate();
+        } else {
+            // Keep the planned horizontal swing and continue the vertical pre-lift.
+            const double phase = (*_ctrlComp->phase)(leg);
+            const double angle = 2. * M_PI * phase;
+            const double base = phase < .5 ? startupPreLift : 0.;
+            const double travel = (_trial80mm ? .080 : _clearance) - base;
+            _feet(2, leg) = _unloadStartFeet(2, leg) + base + travel * (1. - std::cos(angle)) * .5;
+            _feetVel(2, leg) = travel * M_PI * std::sin(angle) / _gaitWave.getTswing();
+        }
+    }
 }
 
 Vec6 State_Canter::bodyWrench() {
     const double mass = _mass;
     const Vec3 gyro = _lowState->getGyroGlobal();
     const double stanceEnd = (_lead + _duty) * _period, flight = _period - stanceEnd;
-    double z = active() ? _reference(2) : _height + (_R * _comBody)(2), vz = 0, az = 0;
+    double z = active() || hardware() ? _reference(2) : _height + (_R * _comBody)(2);
+    double vz = 0, az = 0;
     // Periodic vertical motion: constant upward acceleration in support,
     // ballistic acceleration -g in flight; z and dz match at both boundaries.
-    if (active()) {
+    if (active() && !_supportTransfer.active() && !(hardware() && _startupSupport.retainingRightRear())) {
         double t = std::fmod(_phaseTime, _period);
         double v0 = -9.81 * flight * .5,
                as = 9.81 * flight / stanceEnd;
@@ -132,9 +402,26 @@ Vec6 State_Canter::bodyWrench() {
             vz = -v0 - 9.81 * f;
             az = -9.81;
         }
+        if (hardware()) {
+            // Start at the held height with zero vertical velocity and acceleration.
+            // Blend into the periodic reference over one cycle after confirmed touchdown.
+            const double sinceTouchdown = _phaseTime - (1 + _bias(0)) * _period;
+            const double u = clip(sinceTouchdown / _period, 0., 1.);
+            const double blend = u * u * u * (10. + u * (-15. + 6. * u));
+            const double blendRate = 30. * u * u * (1. - u) * (1. - u) / _period;
+            const double blendAccel = 60. * u * (1. - u) * (1. - 2. * u) / (_period * _period);
+            const double heightOffset = z - _reference(2);
+            az = blend * az + 2. * blendRate * vz + blendAccel * heightOffset;
+            vz = blend * vz + blendRate * heightOffset;
+            z = _reference(2) + blend * heightOffset;
+        }
     }
     // Hold position during settling; integrate the velocity command once active.
-    Vec3 desV = active() ? _command : Vec3::Zero();
+    const auto handoff = _startupSupport.state();
+    const bool holdingPhase = _supportTransfer.active() ||
+                             (hardware() && (handoff == CanterStartupSupport::State::Unloading ||
+                                             handoff == CanterStartupSupport::State::AwaitingLoad));
+    Vec3 desV = active() && !holdingPhase ? _command : Vec3::Zero();
     if (active())
         _reference.head<2>() += desV.head<2>() * _dt;
     Vec3 err = _reference - _comPosition;
@@ -184,21 +471,86 @@ void State_Canter::allocateForces(const Vec6 &requestedWrench) {
     Vec6 weights;
     weights << 1, 1, 30, 100, 100, 100;
     Vec34 ground;
-    if (!_optimizer.allocate(feetFromCom, *_ctrlComp->contact, forceToTorque, limits(), weights,
-                             requestedWrench, ground)) {
+    VecInt4 supportContact = *_ctrlComp->contact;
+    Vec4 normalForceCaps = Vec4::Constant(180);
+    Vec4 normalForceFloors = Vec4::Constant(5);
+    if (hardware() && active() && _startupSupport.state() == CanterStartupSupport::State::Unloading) {
+        const double remaining = 1. - _startupSupport.unloadFraction();
+        for (int leg : {0, 3}) {
+            normalForceFloors(leg) *= remaining;
+            normalForceCaps(leg) = _unloadStartForceZ(leg) * remaining;
+            if (remaining == 0.) supportContact(leg) = 0;
+        }
+    }
+    if (hardware() && active() && _startupSupport.state() == CanterStartupSupport::State::Confirmed) {
+        // Ease the rear-right support floor down over the first 60 ms after confirmation.
+        const double sinceTouchdown = _phaseTime - (1 + _bias(0)) * _period;
+        const double remaining = clip(1 - sinceTouchdown / .060, 0, 1);
+        normalForceFloors(2) += remaining * (_rearRightForceAtTouchdown - 5);
+    }
+    const double unload = _supportTransfer.unloadFraction();
+    if (unload > 0.) {
+        for (int leg : {0, 3}) {
+            normalForceFloors(leg) *= 1. - unload;
+            normalForceCaps(leg) = (1. - unload) * _transferStartForceZ(leg);
+            if (unload >= 1.) supportContact(leg) = 0;
+        }
+    }
+    const Vec34 measuredFeet = _ctrlComp->estimator->getFeetPos();
+    const Vec34 measuredVel = _ctrlComp->estimator->getFeetVel();
+    Vec34 swingForce = Vec34::Zero();
+    ContactForceOptimizer::TorqueBounds bounds;
+    const Vec34 measuredQ = _lowState->getQ();
+    for (int leg = 0; leg < 4; ++leg) {
+        const double blend = (*_ctrlComp->contact)(leg) ? startupUnloadBlend(leg) : 1.;
+        if (blend > 0.)
+            swingForce.col(leg) = blend * (400 * (_feet.col(leg) - measuredFeet.col(leg)) +
+                                           12 * (_feetVel.col(leg) - measuredVel.col(leg)));
+        if (_supportTransfer.active()) {
+            const double kd = .8 + .2 * blend;
+            const double kp = .8 + (30. - .8) * blend;
+            const Vec3 offset = forceToTorque[leg] * swingForce.col(leg) +
+                                kp * (_qGoal.segment<3>(3 * leg) - measuredQ.col(leg)) +
+                                kd * _qdGoal.segment<3>(3 * leg);
+            const Vec3 headroom = limits().array() - kd * jointSpeedLimit;
+            bounds.lower.col(leg) = -headroom - offset;
+            bounds.upper.col(leg) = headroom - offset;
+        }
+    }
+    if (!swingForce.allFinite()) {
+        fail("non-finite swing force");
+        return;
+    }
+
+    using TransferState = CanterSupportTransfer::State;
+    if (_supportTransfer.state() == TransferState::FrontLeftReady) {
+        const VecInt4 receiving(1, 0, 1, 1);
+        ContactForceOptimizer check;
+        Vec34 prediction;
+        _frontLeftSupportFeasible = check.allocate(
+            feetFromCom, receiving, forceToTorque, limits(), weights,
+            requestedWrench, prediction, normalForceCaps, normalForceFloors, &bounds);
+        if (_frontLeftSupportFeasible) {
+            const Vec3 achievedForce = prediction.rowwise().sum();
+            Vec3 achievedMoment = Vec3::Zero();
+            for (int leg = 0; leg < 4; ++leg)
+                achievedMoment += feetFromCom.col(leg).cross(prediction.col(leg));
+            _frontLeftSupportFeasible =
+                (achievedForce - requestedWrench.head<3>()).norm() <= .10 * _mass * 9.81 &&
+                (achievedMoment - requestedWrench.tail<3>()).norm() <= 2. &&
+                std::abs(achievedMoment(0) - requestedWrench(3)) <= 1.;
+        }
+    }
+    const auto *torqueBounds = _supportTransfer.rearRightLanded() ? &bounds : nullptr;
+    if (!_optimizer.allocate(feetFromCom, supportContact, forceToTorque, limits(), weights,
+                             requestedWrench, ground, normalForceCaps, normalForceFloors,
+                             torqueBounds)) {
         fail("force QP infeasible/non-finite");
         return;
     }
-    // QP returns ground-on-robot forces; stance actuator foot forces use the opposite sign.
-    Vec34 force = -ground;
-    Vec34 measuredFeet = _ctrlComp->estimator->getFeetPos();
-    Vec34 measuredVel = _ctrlComp->estimator->getFeetVel();
-   
-    // Swing uses Cartesian impedance F=400*(p*-p)+12*(v*-v), including during flight.
-    for (int i = 0; i < 4; ++i)
-        if (!(*_ctrlComp->contact)(i))
-            force.col(i) = 400 * (_feet.col(i) - measuredFeet.col(i)) +
-                           12 * (_feetVel.col(i) - measuredVel.col(i));
+    _allocatedSupportForceZ = ground.row(2).transpose();
+    _supportForceAllocated = true;
+    const Vec34 force = swingForce - ground;
     if (!force.allFinite()) {
         fail("non-finite foot force");
         return;
@@ -251,15 +603,17 @@ void State_Canter::jointTargets() {
         fail("inverse kinematics");
         return;
     }
+    _rawQdGoal = _qdGoal;
     for (int i = 0; i < 12; ++i) {
         int j = i % 3;
         const double lower[] = {-.863, -.686, -2.818}, upper[] = {.863, 4.501, -.888};
         _qGoal(i) = clip(_qGoal(i), lower[j] + .01, upper[j] - .01);
-        _qdGoal(i) = clip(_qdGoal(i), -12, 12);
+        _qdGoal(i) = clip(_qdGoal(i), -jointSpeedLimit, jointSpeedLimit);
     }
 }
 // Control pipeline: estimate -> trajectory -> joint targets -> body wrench -> forces -> torque.
 void State_Canter::run() {
+    _supportForceAllocated = false;
     if (_fault) {
         fail("latched fault");
         return;
@@ -274,7 +628,13 @@ void State_Canter::run() {
         return;
     } //prevents NANs
 
-    if (_lowState->getQd().cwiseAbs().maxCoeff() > 80) {
+    const bool hardware = this->hardware();
+    if (hardware && _lowState->userCmd == UserCommand::L2_B) {
+        fail("passive requested");
+        return;
+    }
+    const double maxJointSpeed = _lowState->getQd().cwiseAbs().maxCoeff();
+    if (maxJointSpeed > (hardware ? jointSpeedLimit : 80.)) {
         fail("measured overspeed");
         return;
     }
@@ -285,11 +645,31 @@ void State_Canter::run() {
         return;
     }
     
-    const Vec3 targetCommand = _R0 * Vec3(invNormalize(_lowState->userValue.ly, -.4, .4),
+    if (hardware) {
+        const Vec3 rpy = rotMatToRPY(_R);
+        if (!rpy.allFinite() || rpy.head<2>().cwiseAbs().maxCoeff() > .262 ||
+            std::abs(_comPosition(2) - _reference(2)) > .08 ||
+            std::abs(_comVelocity(2)) > .60) {
+            fail("hardware tilt, height or vertical speed limit");
+            return;
+        }
+        if (_stage == Stage::Settling && _torqueBlend >= 1) {
+            const bool settled = maxJointSpeed < 1 && _comVelocity.norm() < .10 &&
+                                 rpy.head<2>().cwiseAbs().maxCoeff() < .175;
+            _settledTime = settled ? _settledTime + _dt : 0;
+        }
+    }
+
+    Vec3 targetCommand = _R0 * Vec3(invNormalize(_lowState->userValue.ly, -.4, .4),
                                           -invNormalize(_lowState->userValue.lx, -.3, .3), 0);
+    if (hardware && targetCommand.norm() > .16) targetCommand *= .16 / targetCommand.norm();
     for (int i = 0; i < 2; ++i)
         _command(i) += clip(targetCommand(i) - _command(i), -.3 * _dt, .3 * _dt);
     _requested = _requested || targetCommand.head<2>().norm() > .03;
+    if (hardware && _stage == Stage::Waiting) {
+        recordDiagnostic();
+        return;
+    }
     footTrajectory();
     jointTargets();
     if (_fault)
@@ -305,15 +685,85 @@ void State_Canter::run() {
         return;
     }
     applyJointControl();
+    if (!_fault) recordDiagnostic();
+}
+
+void State_Canter::recordDiagnostic() {
+    if (_diagnosticCount >= _diagnosticRows.size()) return;
+    const long long now = getSystemTime();
+    const Vec3 rpy = rotMatToRPY(_R);
+    auto &row = _diagnosticRows[_diagnosticCount++];
+    row = {{(now - _diagnosticStart) * 1e-6, double(_diagnosticSegment),
+            _diagnosticPrevious ? (now - _diagnosticPrevious) * .001 : 0,
+            double(_stage), double(_fault), _lowState->userValue.lx, _lowState->userValue.ly,
+            _lowState->userValue.rx, _command(0), _command(1),
+            _comPosition(0), _comPosition(1), _comPosition(2),
+            _comVelocity(0), _comVelocity(1), _comVelocity(2),
+            _reference(0), _reference(1), _reference(2), rpy(2), _lowState->getGyroGlobal()(2), rpy(0), rpy(1),
+            double((*_ctrlComp->contact)(0)), double((*_ctrlComp->contact)(1)),
+            double((*_ctrlComp->contact)(2)), double((*_ctrlComp->contact)(3)),
+            (*_ctrlComp->phase)(0), (*_ctrlComp->phase)(1), (*_ctrlComp->phase)(2), (*_ctrlComp->phase)(3)}};
+    for (int i = 0; i < 12; ++i) {
+        row[31 + i] = _lowCmd->motorCmd[i].tau;
+        row[43 + i] = _lowState->motorState[i].q;
+        row[55 + i] = _lowState->motorState[i].dq;
+    }
+    const double unavailable = std::numeric_limits<double>::quiet_NaN();
+    const bool hasFeedback = _lowState->go1FeedbackAvailable;
+    for (int i = 0; i < 12; ++i) {
+        row[67 + i] = hasFeedback ? _lowState->motorState[i].tauEst : unavailable;
+    }
+    for (int i = 0; i < 4; ++i) {
+        row[79 + i] = hasFeedback ? _lowState->go1FootForce[i] : unavailable;
+        row[83 + i] = hasFeedback ? _lowState->go1FootForceEstimate[i] : unavailable;
+        row[87 + i] = _supportForceAllocated && !_fault ? _allocatedSupportForceZ(i) : unavailable;
+    }
+    row[91] = hasFeedback ? _lowState->go1FeedbackTick : unavailable;
+    row[92] = _lowState->go1FeedbackFresh;
+    row[93] = hardware() && active() ? static_cast<double>(_startupSupport.state()) : unavailable;
+    row[94] = hardware() && !_fault ? _torqueBlend : unavailable;
+    row[95] = hardware() && active() ? _startupSupport.unloadFraction() : unavailable;
+    const Vec3 frontRight = _ctrlComp->estimator->getFootPos(0);
+    row[96] = active() && !_fault ? _feet(1, 0) : unavailable;
+    row[97] = active() && !_fault ? _feet(2, 0) : unavailable;
+    row[98] = frontRight(1);
+    row[99] = frontRight(2);
+    for (int i = 0; i < 12; ++i) {
+        row[100 + i] = active() && !_fault ? _rawQdGoal(i) : unavailable;
+        row[112 + i] = _lowCmd->motorCmd[i].dq;
+        row[124 + i] = _lowCmd->motorCmd[i].Kd;
+    }
+    row[136] = 0;  // This test never enters the former single-foot hold.
+    row[137] = static_cast<double>(_supportTransfer.state());
+    row[138] = _supportTransfer.unloadFraction();
+    row[139] = _supportTransfer.state() == CanterSupportTransfer::State::FrontLeftReady
+                   ? double(_frontLeftSupportFeasible) : unavailable;
+    row[140] = _supportTransfer.succeeded();
+    row[141] = _lowState->getGyro().norm();
+    row[142] = _transferBodyStable;
+    _diagnosticPrevious = now;
 }
 void State_Canter::applyJointControl() {
     const Vec12 q = vec34ToVec12(_lowState->getQ()), qd = vec34ToVec12(_lowState->getQd());
+    const bool motorDamping = hardware() && active();
+    Vec12 motorKd = Vec12::Zero();
     for (int i = 0; i < 12; ++i) {
-        bool swing = !(*_ctrlComp->contact)(i / 3);
-        // Combined position/force control; PD is added explicitly before torque saturation.
-        _tau(i) +=
-            (swing ? 30. : .8) * (_qGoal(i) - q(i)) + (swing ? 1. : .8) * (_qdGoal(i) - qd(i));
-        _tau(i) = clip(_tau(i), -limits()(i % 3), limits()(i % 3));
+        const int leg = i / 3;
+        const double swingBlend = (*_ctrlComp->contact)(leg) ? startupUnloadBlend(leg) : 1.;
+        const double kd = .8 + .2 * swingBlend;
+        const double kp = .8 + (30. - .8) * swingBlend;
+        const double effortLimit = limits()(i % 3);
+        _tau(i) += kp * (_qGoal(i) - q(i));
+        if (motorDamping) {
+            motorKd(i) = kd;
+            // Reserve effort for motor-side damping over the allowed speed range.
+            const double headroom = effortLimit - kd * jointSpeedLimit;
+            const double targetTorque = kd * _qdGoal(i);
+            _tau(i) = clip(_tau(i), -headroom - targetTorque, headroom - targetTorque);
+        } else {
+            _tau(i) += kd * (_qdGoal(i) - qd(i));
+            _tau(i) = clip(_tau(i), -effortLimit, effortLimit);
+        }
     }
     if (!_tau.allFinite()) {
         fail("total torque");
@@ -325,9 +775,16 @@ void State_Canter::applyJointControl() {
         m.q = _qGoal(i);
         m.dq = _qdGoal(i);
         m.tau = _tau(i);
-        // Motor PD is zero because the joint impedance term is already included in tau.
         m.Kp = 0;
-        m.Kd = 0;
+        m.Kd = motorKd(i);
+        if (hardware() && !active()) {
+            const auto &stand = _standCommand.motorCmd[i];
+            m.q = stand.q;
+            m.dq = stand.dq;
+            m.tau = (1 - _torqueBlend) * stand.tau + _torqueBlend * m.tau;
+            m.Kp = (1 - _torqueBlend) * stand.Kp;
+            m.Kd = (1 - _torqueBlend) * stand.Kd;
+        }
     }
 }
 void State_Canter::updateComState() {
@@ -337,9 +794,8 @@ void State_Canter::updateComState() {
 }
 
 void State_Canter::fail(const char *stage) {
-    if (!_fault) {
-        std::cerr << "Canter failsafe: " << stage << std::endl;
-    }
+    const bool newFault = !_fault;
+    if (newFault) std::cerr << "Canter failsafe: " << stage << std::endl;
     _fault = true;
     _ctrlComp->ioInter->setPassive();
     for (auto &m : _lowCmd->motorCmd) {
@@ -348,6 +804,7 @@ void State_Canter::fail(const char *stage) {
         m.dq = 0;
         m.tau = 0;
         m.Kp = 0;
-        m.Kd = 8;
+        m.Kd = _ctrlComp->ctrlPlatform == CtrlPlatform::REALROBOT ? 3 : 8;
     }
+    if (newFault) recordDiagnostic();
 }

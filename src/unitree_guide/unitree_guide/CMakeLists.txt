@@ -2,11 +2,11 @@ cmake_minimum_required(VERSION 3.14)
 project(unitree_guide)
 
 set(ROBOT_TYPE Go1)         # The type of robot, support Go1 and A1 currently
-set(PLATFORM amd64)         # The platform to compile, support amd64 and arm64
+set(PLATFORM amd64 CACHE STRING "SDK architecture")         # The platform to compile, support amd64 and arm64
 
-set(CATKIN_MAKE ON)        # Use CATKIN_MAKE or not, ON or OFF
-set(SIMULATION ON)         # Use Gazebo or not, ON or OFF
-set(REAL_ROBOT OFF)          # Link real robot or not, ON or OFF
+option(CATKIN_MAKE "Build in a catkin workspace" ON)
+option(SIMULATION "Use Gazebo" ON)
+option(REAL_ROBOT "Use the physical robot SDK" OFF)
 set(DEBUG OFF)              # Use debug functions or not, ON or OFF
 set(MOVE_BASE OFF)               # Need move_base or not, ON or OFF 
 
@@ -119,6 +119,12 @@ file(GLOB_RECURSE SRC_LIST
     "src/*/*.cpp"
     "src/*/*.cc"
 )
+if(SIMULATION)
+    list(FILTER SRC_LIST EXCLUDE REGEX "/FSM/State_Canter[.]cpp$")
+else()
+    list(FILTER SRC_LIST EXCLUDE REGEX "/FSM/simulation/")
+    list(FILTER SRC_LIST EXCLUDE REGEX "/CentroidalModel\\.cpp$")
+endif()
 
 add_executable(junior_ctrl src/main.cpp ${SRC_LIST})
 target_compile_options(junior_ctrl PRIVATE
@@ -146,7 +152,3 @@ if(REAL_ROBOT)
     endif()
 endif()
 target_link_libraries(junior_ctrl -pthread lcm)
-
-if(NOT CATKIN_MAKE)
-    set(EXECUTABLE_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/bin)
-endif()

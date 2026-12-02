@@ -5,11 +5,15 @@
 
 #include "interface/IOSDK.h"
 #include "interface/WirelessHandle.h"
+#include <cstdlib>
+#include <cstring>
 #include <stdio.h>
 
 #ifdef ROBOT_TYPE_Go1
 IOSDK::IOSDK():_safe(UNITREE_LEGGED_SDK::LeggedType::Aliengo), _udp(UNITREE_LEGGED_SDK::LOWLEVEL, 8090, "192.168.123.10", 8007){
     std::cout << "The control interface for real robot" << std::endl;
+    const char *gait = std::getenv("GO1_GAIT");
+    _watchCanter = gait && std::strcmp(gait, "canter") == 0;
     _udp.InitCmdData(_lowCmd);
     cmdPanel = new WirelessHandle();
 
@@ -41,7 +45,32 @@ IOSDK::IOSDK():_safe(UNITREE_LEGGED_SDK::LeggedType::Aliengo), _udp(UNITREE_LEGG
 
 
 void IOSDK::sendRecv(const LowlevelCmd *cmd, LowlevelState *state){
+#ifdef ROBOT_TYPE_Go1
+    state->go1FeedbackFresh = false;
+    const auto previousRecvCount = _udp.udpState.RecvCount;
+    _udp.Recv();
+    const bool fresh = _udp.udpState.RecvCount != previousRecvCount;
+    if (fresh) _udp.GetRecv(_lowState);
+
+    const char *previousFault = _imuWatchdog.fault();
+    if (_watchCanter) {
+        _imuWatchdog.update(Go1ImuWatchdog::Clock::now(),
+                            fresh ? &_lowState.imu.quaternion : nullptr,
+                            fresh ? &_lowState.imu.gyroscope : nullptr);
+    }
+    const bool allowControl = !_watchCanter || _imuWatchdog.ready();
+#endif
+
     for(int i(0); i < 12; ++i){
+#ifdef ROBOT_TYPE_Go1
+        if (!allowControl) {
+            auto &motor = _lowCmd.motorCmd[i];
+            motor.mode = 10;
+            motor.q = motor.dq = motor.Kp = motor.tau = 0;
+            motor.Kd = 3;
+            continue;
+        }
+#endif
         _lowCmd.motorCmd[i].mode = cmd->motorCmd[i].mode;
         _lowCmd.motorCmd[i].q    = cmd->motorCmd[i].q;
         _lowCmd.motorCmd[i].dq   = cmd->motorCmd[i].dq;
@@ -53,8 +82,35 @@ void IOSDK::sendRecv(const LowlevelCmd *cmd, LowlevelState *state){
     _udp.SetSend(_lowCmd);
     _udp.Send();
 
+#ifdef ROBOT_TYPE_Go1
+    if (!allowControl) {
+        if (!previousFault && _imuWatchdog.fault()) {
+            std::cerr << "Go1 IMU watchdog: " << _imuWatchdog.fault()
+                      << ". Passive damping latched until controller restart." << std::endl;
+        }
+        state->userCmd = _imuWatchdog.fault() ? UserCommand::L2_B : UserCommand::NONE;
+        state->userValue.setZero();
+        return;
+    }
+    if (!_reportedReady) {
+        if (!fresh && !_watchCanter) {
+            state->userCmd = UserCommand::NONE;
+            return;
+        }
+        _reportedReady = true;
+        std::cout << "Go1 feedback received. Remote L2+A requests fixed stand." << std::endl;
+    }
+    if (fresh) {
+        state->go1FootForce = _lowState.footForce;
+        state->go1FootForceEstimate = _lowState.footForceEst;
+        state->go1FeedbackTick = _lowState.tick;
+        state->go1FeedbackAvailable = true;
+        state->go1FeedbackFresh = true;
+    }
+#else
     _udp.Recv();
     _udp.GetRecv(_lowState);
+#endif
 
     for(int i(0); i < 12; ++i){
         state->motorState[i].q = _lowState.motorState[i].q;
