@@ -24,7 +24,7 @@ The CSV holds up to 60000 gait samples. FixedStand and Passive are logged as tra
 Press L2+B for Passive before pressing Ctrl+C to save the buffered CSV.
 TEXT
 if [[ "$gait" == canter ]]; then
-    if [[ "$trial" == --80mm ]]; then echo 'First diagonal swing trial: 80 mm over 216 ms.'; fi
+    if [[ "$trial" == --80mm ]]; then echo 'First diagonal swing trial: 80 mm over 240 ms.'; fi
     echo 'Experimental canter. Use a support rig and wait for stable fixed stand before pressing START.'
     echo 'Stick input starts supported canter. Hold the stick to repeat successful cycles.'
     echo 'Center the stick to hold after the current cycle. Flight is disabled.'

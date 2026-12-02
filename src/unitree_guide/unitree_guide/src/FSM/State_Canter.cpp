@@ -24,7 +24,7 @@ Vec3 limits() { return Vec3(23.7, 23.7, 35.55); }
 
 State_Canter::State_Canter(CtrlComponents *c)
     : FSMState(c, FSMStateName::CANTER, "canter"),
-      _period(c->ctrlPlatform == CtrlPlatform::REALROBOT ? .45 : .24),
+      _period(c->ctrlPlatform == CtrlPlatform::REALROBOT ? .50 : .24),
       _gaitWave(_period, _duty, _bias), _gait(c, &_gaitWave) {
     const char *gait = std::getenv("GO1_GAIT");
     const char *path = std::getenv("GO1_DIAGNOSTIC_CSV");
@@ -288,10 +288,8 @@ void State_Canter::updateSupportTransfer() {
     const bool atRearRightTouchdown = _phaseTime >= 2 * _period;
     const bool wasLanded = _supportTransfer.rearRightLanded();
     const auto previous = _supportTransfer.state();
-    const Vec3 rpy = rotMatToRPY(_lowState->getRotMat());
     _transferBodyStable = std::abs(_comPosition(2) - _reference(2)) <= .03 &&
                           std::abs(_comVelocity(2)) <= .15 &&
-                          rpy.head<2>().cwiseAbs().maxCoeff() <= .12 &&
                           _lowState->getGyro().norm() <= .6;
     _supportTransfer.advance(_dt, atRearRightTouchdown, _lowState->go1FootForce,
                              _lowState->go1FeedbackFresh && _lowState->go1FeedbackAvailable,
