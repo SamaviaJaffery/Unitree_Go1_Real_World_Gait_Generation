@@ -192,7 +192,11 @@ void State_Canter::forces() {
     for (int i = 0; i < 2; ++i)
         ddP(i) = clip(ddP(i), -4, 4);
     ddP(2) = clip(ddP(2), -9.81, 15);
-    Vec3 dW = 100 * rotMatToExp(_R0 * _R.transpose()) - 12 * gyro;
+    const Vec3 errorInHeading = _R0.transpose() * rotMatToExp(_R0 * _R.transpose());
+    const Vec3 attitudeKp(100., 160., 100.);  // Roll, pitch, yaw in the starting heading frame.
+    const Vec3 attitudeKd(12., 13., 12.);
+    const Vec3 gyroInHeading = _R0.transpose() * gyro;
+    Vec3 dW = _R0 * (attitudeKp.cwiseProduct(errorInHeading) - attitudeKd.cwiseProduct(gyroInHeading));
     if (!dW.allFinite()) {
         fail("angular acceleration");
         return;

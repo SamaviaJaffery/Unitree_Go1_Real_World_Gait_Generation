@@ -28,8 +28,16 @@ def read_recording(path):
                "com_vx", "com_vy"}
     for leg in LEGS:
         columns.update((f"contact_{leg}", f"foot_force_raw_{leg}"))
+        columns.add(f"allocated_forward_force_n_{leg}")
     for signal in ("dq_measured", "dq_raw_target", "dq_command", "tau_command", "tau_estimated"):
         columns.update(f"{signal}_{i}" for i in range(12))
+    columns.update(("requested_lateral_force_n", "allocated_lateral_force_n",
+                    "requested_roll_moment_nm", "allocated_roll_moment_nm",
+                    "requested_forward_force_n", "allocated_forward_force_n",
+                    "requested_pitch_moment_nm", "allocated_pitch_moment_nm"))
+    for leg in ("FL", "RR"):
+        for target in ("planned", "ik_input", "ik_output"):
+            columns.add(f"foot_{target}_heading_y_{leg}")
 
     with path.open(newline="") as stream:
         header = next(csv.reader(stream), [])
@@ -98,6 +106,50 @@ def plot_recording(path):
         if ax.lines:
             ax.legend(loc="upper right", ncol=2)
     save(fig, axes, "overview")
+
+    if "allocated_forward_force_n" in data:
+        fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 8))
+        fig.suptitle("Canter force allocation · positive forward follows the starting heading")
+        for source, style in (("requested", "--"), ("allocated", "-")):
+            plot(axes[0], f"{source}_forward_force_n", source.title(), linestyle=style)
+            plot(axes[2], f"{source}_pitch_moment_nm", source.title(), linestyle=style)
+        for leg, color in zip(LEGS, LEG_COLORS):
+            plot(axes[1], f"allocated_forward_force_n_{leg}", leg, color=color)
+        axes[0].set_ylabel("Net forward force (N)")
+        axes[1].set_ylabel("Forward force per foot (N)")
+        axes[2].set_ylabel("Pitch moment (N·m)")
+        axes[2].set_xlabel("Elapsed time (s)")
+        for ax in axes:
+            if ax.lines:
+                ax.legend(loc="upper right", ncol=4)
+            ax.axhline(0, color="black", linewidth=0.7, alpha=0.5)
+        save(fig, axes, "force-allocation")
+
+    if "allocated_lateral_force_n" in data:
+        diagonal = ((data["contact_FL"] == 1) & (data["contact_RR"] == 1) &
+                    (data["contact_FR"] == 0) & (data["contact_RL"] == 0))
+        fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 8))
+        fig.suptitle("Canter diagonal support · front-left and rear-right planted")
+
+        def plot_diagonal(ax, values, label, **kwargs):
+            values = np.where(diagonal, values, np.nan)
+            ax.plot(timeline, np.insert(values, boundaries, np.nan), label=label, **kwargs)
+
+        for source, style in (("requested", "--"), ("allocated", "-")):
+            plot_diagonal(axes[0], data[f"{source}_lateral_force_n"], source.title(), linestyle=style)
+            plot_diagonal(axes[1], data[f"{source}_roll_moment_nm"], source.title(), linestyle=style)
+        for leg, color in (("FL", "tab:orange"), ("RR", "tab:green")):
+            planned = data[f"foot_planned_heading_y_{leg}"]
+            for target, label, style in (("ik_input", "IK input", "--"), ("ik_output", "IK output", "-")):
+                delta = 1000 * (data[f"foot_{target}_heading_y_{leg}"] - planned)
+                plot_diagonal(axes[2], delta, f"{leg} {label}", color=color, linestyle=style)
+        axes[0].set_ylabel("Sideways force (N)")
+        axes[1].set_ylabel("Roll moment (N·m)")
+        axes[2].set_ylabel("Sideways shift from plan (mm)")
+        axes[2].set_xlabel("Elapsed time (s)")
+        for ax in axes:
+            ax.legend(loc="upper right", ncol=2)
+        save(fig, axes, "diagonal-support")
 
     fig, axes = plt.subplots(4, 3, sharex=True, figsize=(13, 10))
     fig.suptitle("Joint velocities (rad/s) · vertical red lines mark faults")

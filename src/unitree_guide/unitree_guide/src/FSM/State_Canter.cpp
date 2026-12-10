@@ -15,7 +15,7 @@
 #include <limits>
 
 namespace {
-constexpr double jointSpeedLimit = 12.;
+constexpr double jointSpeedLimit = 14.;
 constexpr double startupPreLift = .006;
 double clip(double x, double lo, double hi) { return std::max(lo, std::min(hi, x)); }
 Vec3 hip(int i) { return Vec3(i < 2 ? .1881 : -.1881, i % 2 ? .04675 : -.04675, 0); }
@@ -24,7 +24,7 @@ Vec3 limits() { return Vec3(23.7, 23.7, 35.55); }
 
 State_Canter::State_Canter(CtrlComponents *c)
     : FSMState(c, FSMStateName::CANTER, "canter"),
-      _period(c->ctrlPlatform == CtrlPlatform::REALROBOT ? .50 : .24),
+      _period(c->ctrlPlatform == CtrlPlatform::REALROBOT ? .47 : .24),
       _gaitWave(_period, _duty, _bias), _gait(c, &_gaitWave) {
     const char *gait = std::getenv("GO1_GAIT");
     const char *path = std::getenv("GO1_DIAGNOSTIC_CSV");
@@ -57,8 +57,18 @@ State_Canter::~State_Canter() {
         for (int i = 0; i < 12; ++i) output << ',' << prefix << i;
     }
     output << ",holding_last_support,support_transfer_state,support_transfer_fraction,"
-              "front_left_support_feasible,support_transfer_succeeded,body_angular_speed,support_transfer_body_stable\n"
-           << std::setprecision(12);
+              "front_left_support_feasible,support_transfer_succeeded,body_angular_speed,support_transfer_body_stable"
+              ",requested_lateral_force_n,allocated_lateral_force_n,requested_roll_moment_nm,allocated_roll_moment_nm";
+    for (const char *leg : {"FL", "RR"}) {
+        for (const char *target : {"planned", "ik_input", "ik_output"}) {
+            for (char axis : {'x', 'y', 'z'})
+                output << ",foot_" << target << "_heading_" << axis << '_' << leg;
+        }
+    }
+    output << ",requested_forward_force_n,allocated_forward_force_n,requested_pitch_moment_nm,allocated_pitch_moment_nm";
+    for (const char *leg : {"FR", "FL", "RR", "RL"})
+        output << ",allocated_forward_force_n_" << leg;
+    output << '\n' << std::setprecision(12);
     for (size_t row = 0; row < _diagnosticCount; ++row) {
         for (size_t column = 0; column < _diagnosticRows[row].size(); ++column) {
             if (column) output << ',';
@@ -80,7 +90,6 @@ void State_Canter::enter() {
     _frontLeftSupportFeasible = false;
     _transferBodyStable = false;
     _transferRearTargetHeld = false;
-    _repeatStableTime = 0.;
     ++_diagnosticSegment;
     _diagnosticPrevious = 0;
     _stage = Stage::Waiting;
@@ -99,9 +108,12 @@ void State_Canter::enter() {
     // Canter-only rigid model from the existing Unitree robot parameters.
     _mass = _ctrlComp->robotModel->getRobMass();
     _comBody = _ctrlComp->robotModel->getPcb();
+    _comBody(0) = -0.005;  // Hardware canter trial: 5 mm behind the body origin.
     _inertia = _ctrlComp->robotModel->getRobInertial();
     updateComState();
     _reference = _comPosition;
+    _hardwareCycleRepeated = false;
+    _startingLateralPosition = _R0.col(1).dot(_comPosition);
     if (hardware()) {
         const Vec3 rpy = rotMatToRPY(_R);
         if (!rpy.allFinite() || !_comPosition.allFinite() || !_comVelocity.allFinite() ||
@@ -190,7 +202,7 @@ void State_Canter::updateCanterWave() {
         if (hardware()) beginHardwareCycle();
     } else if (hardware()) {
         if (readyForNextHardwareCycle()) {
-            _reference.head<2>() = _comPosition.head<2>();
+            _hardwareCycleRepeated = true;
             _command.setZero();
             _gait.restart();
             beginHardwareCycle();
@@ -249,13 +261,13 @@ void State_Canter::updateCanterWave() {
 }
 
 void State_Canter::beginHardwareCycle() {
-    // Restart at the front-left touchdown with all feet planted.
+    // On repeats, shorten the planted interval before diagonal unloading by 24 ms.
     _supportTransfer = CanterSupportTransfer{};
     _frontLeftSupportFeasible = false;
     _transferBodyStable = false;
     _transferRearTargetHeld = false;
-    _repeatStableTime = 0.;
-    _startupSupport.begin(_lead * _period, (_bias(0) + _duty) * _period,
+    const double startPhase = _lead * _period + (_hardwareCycleRepeated ? .024 : 0.);
+    _startupSupport.begin(startPhase, (_bias(0) + _duty) * _period,
                           (1 + _bias(0)) * _period, _lowState->go1FootForce,
                           _lowState->go1FeedbackTick);
 }
@@ -264,14 +276,12 @@ bool State_Canter::readyForNextHardwareCycle() {
     if (!_supportTransfer.cycleComplete()) return false;
     const auto &stick = _lowState->userValue;
     const auto &load = _lowState->go1FootForce;
-    const bool ready = _lowState->userCmd != UserCommand::L2_A &&
-                       _lowState->userCmd != UserCommand::L2_B &&
-                       std::hypot(.4 * stick.ly, .3 * stick.lx) > .03 &&
-                       _lowState->go1FeedbackAvailable && _lowState->go1FeedbackFresh &&
-                       load[0] > 93 && load[1] > 108 && load[2] > 108 && load[3] > 108 &&
-                       _transferBodyStable && _comVelocity.norm() <= .10;
-    _repeatStableTime = ready ? _repeatStableTime + _dt : 0.;
-    return _repeatStableTime >= .10;
+    return _lowState->userCmd != UserCommand::L2_A &&
+           _lowState->userCmd != UserCommand::L2_B &&
+           std::hypot(.4 * stick.ly, .3 * stick.lx) > .03 &&
+           _lowState->go1FeedbackAvailable && _lowState->go1FeedbackFresh &&
+           load[0] > 93 && load[1] > 108 && load[2] > 108 && load[3] > 108 &&
+           _transferBodyStable && _comVelocity.norm() <= .10;
 }
 
 void State_Canter::updateSupportTransfer() {
@@ -282,7 +292,6 @@ void State_Canter::updateSupportTransfer() {
             _phaseTime < (1 + _bias(0) + _duty) * _period)
             return;
         _supportTransfer.begin(tick);
-        _reference.head<2>() = _comPosition.head<2>();
     }
 
     const bool atRearRightTouchdown = _phaseTime >= 2 * _period;
@@ -290,7 +299,7 @@ void State_Canter::updateSupportTransfer() {
     const auto previous = _supportTransfer.state();
     _transferBodyStable = std::abs(_comPosition(2) - _reference(2)) <= .03 &&
                           std::abs(_comVelocity(2)) <= .15 &&
-                          _lowState->getGyro().norm() <= .80;
+                          _lowState->getGyro().norm() <= 2;
     _supportTransfer.advance(_dt, atRearRightTouchdown, _lowState->go1FootForce,
                              _lowState->go1FeedbackFresh && _lowState->go1FeedbackAvailable,
                              tick, _transferBodyStable,
@@ -339,6 +348,33 @@ void State_Canter::footTrajectory() {
     const bool firstSwing = hardware() && active() && _startupSupport.retainingRightRear();
     _gait.setGait(_command.head<2>(), 0, _clearance);
     _gait.run(_feet, _feetVel, firstSwing || _supportTransfer.frontLeftSwinging());
+    if (_supportTransfer.frontLeftSwinging() && !_hardwareCycleRepeated) {
+        const Vec3 left = _R0.col(1);
+        const double lateral = left.dot(_feet.col(1));
+        if ((*_ctrlComp->phase)(1) == 0.) {
+            // The planner anchors this first swing at measured liftoff.
+            _frontLeftLiftoffLateral = lateral;
+            _limitFrontLeftInward = _lowState->userValue.lx == 0.;
+        }
+        if (_limitFrontLeftInward) {
+            _feet.col(1) += left * std::max(0., _frontLeftLiftoffLateral - lateral);
+            _feetVel.col(1) -= left * std::min(0., left.dot(_feetVel.col(1)));
+        }
+    }
+    if (_hardwareCycleRepeated && _supportTransfer.frontLeftSwinging()) {
+        const double phase = (*_ctrlComp->phase)(1);
+        if (phase == 0.) {
+            const auto &stick = _lowState->userValue;
+            _widenFrontLeftSwing = stick.ly > 0. && stick.lx == 0. && stick.rx == 0.;
+        }
+        if (_widenFrontLeftSwing) {
+            // Shift the nominal touchdown left using the planner's horizontal swing profile.
+            const Vec3 offset = .010 * _R0.col(1);
+            const double angle = 2. * M_PI * phase;
+            _feet.col(1) += offset * (phase - std::sin(angle) / (2. * M_PI));
+            _feetVel.col(1) += offset * ((1. - std::cos(angle)) / _gaitWave.getTswing());
+        }
+    }
     if (_supportTransfer.active() && !_supportTransfer.rearRightLanded() &&
         _phaseTime >= 2 * _period) {
         if (!_transferRearTargetHeld) {
@@ -430,6 +466,30 @@ Vec6 State_Canter::bodyWrench() {
     ddP(1) =
         (active() ? 50. : 100.) * err(1) + (active() ? 12. : 20.) * (desV(1) - _comVelocity(1));
     ddP(2) = az + 150 * (z - _comPosition(2)) + 20 * (vz - _comVelocity(2));
+    const auto &contact = *_ctrlComp->contact;
+    if (hardware() && active() && _hardwareCycleRepeated && _lowState->userValue.lx == 0. &&
+        contact(0) && contact(1) && !contact(2) && contact(3)) {
+        // The three receiving feet can correct sideways drift during right-rear swing.
+        constexpr double maxCorrectionForce = 6.;
+        constexpr double fullCorrectionDistance = .02;
+        const Vec3 sideways = _R0.col(1);
+        const double lateralError = _startingLateralPosition - sideways.dot(_comPosition);
+        const double correction = clip(lateralError / fullCorrectionDistance, -1., 1.);
+        const double phase = clip((*_ctrlComp->phase)(2), 0., 1.);
+        const double ramp = std::sin(M_PI * phase);
+        ddP += sideways * (maxCorrectionForce * correction * ramp * ramp / mass);
+
+        constexpr double brakeTaperStart = .35;
+        const auto &stick = _lowState->userValue;
+        if (stick.ly > 0. && stick.rx == 0. && _supportTransfer.state() == CanterSupportTransfer::State::Landing &&
+            phase > brakeTaperStart && phase < 1.) {
+            // Ease only the backward component while the other three feet support forward travel.
+            const Vec3 forward = _R0.col(0);
+            const double u = (phase - brakeTaperStart) / (1. - brakeTaperStart);
+            const double taper = std::sin(M_PI * u);
+            ddP -= forward * (std::min(0., forward.dot(ddP)) * taper * taper);
+        }
+    }
     if (!ddP.allFinite()) {
         fail("body acceleration");
         return Vec6::Zero();
@@ -440,7 +500,11 @@ Vec6 State_Canter::bodyWrench() {
     ddP(2) = clip(ddP(2), -9.81, 15);
     
     // SO(3) attitude PD: rotation-vector error and measured angular damping.
-    Vec3 dW = 100 * rotMatToExp(_R0 * _R.transpose()) - 12 * gyro;
+    const Vec3 errorInHeading = _R0.transpose() * rotMatToExp(_R0 * _R.transpose());
+    const Vec3 attitudeKp(100., 160., 100.);  // Roll, pitch, yaw in the starting heading frame.
+    const Vec3 attitudeKd(12., 13., 12.);
+    const Vec3 gyroInHeading = _R0.transpose() * gyro;
+    Vec3 dW = _R0 * (attitudeKp.cwiseProduct(errorInHeading) - attitudeKd.cwiseProduct(gyroInHeading));
     
     if (!dW.allFinite()) {
         fail("angular acceleration");
@@ -467,9 +531,13 @@ void State_Canter::allocateForces(const Vec6 &requestedWrench) {
         forceToTorque[i] = _jacobians[i].transpose() * _R.transpose();
     }
     Vec6 weights;
-    weights << 1, 1, 30, 100, 100, 100;
+    weights << 1, 1.4, 1, 100, 100, 80;
     Vec34 ground;
     VecInt4 supportContact = *_ctrlComp->contact;
+    // Emphasize world-X force during the repeated FL/RR diagonal swing-support phase.
+    if (hardware() && active() && _hardwareCycleRepeated &&
+        supportContact == VecInt4(0, 1, 1, 0))
+        weights(0) = 2.;
     Vec4 normalForceCaps = Vec4::Constant(180);
     Vec4 normalForceFloors = Vec4::Constant(5);
     if (hardware() && active() && _startupSupport.state() == CanterStartupSupport::State::Unloading) {
@@ -511,6 +579,7 @@ void State_Canter::allocateForces(const Vec6 &requestedWrench) {
                                 kp * (_qGoal.segment<3>(3 * leg) - measuredQ.col(leg)) +
                                 kd * _qdGoal.segment<3>(3 * leg);
             const Vec3 headroom = limits().array() - kd * jointSpeedLimit;
+            // The optimizer bounds the ground-force torque. Adding offset must fit within ±headroom.
             bounds.lower.col(leg) = -headroom - offset;
             bounds.upper.col(leg) = headroom - offset;
         }
@@ -534,9 +603,9 @@ void State_Canter::allocateForces(const Vec6 &requestedWrench) {
             for (int leg = 0; leg < 4; ++leg)
                 achievedMoment += feetFromCom.col(leg).cross(prediction.col(leg));
             _frontLeftSupportFeasible =
-                (achievedForce - requestedWrench.head<3>()).norm() <= .10 * _mass * 9.81 &&
-                (achievedMoment - requestedWrench.tail<3>()).norm() <= 2. &&
-                std::abs(achievedMoment(0) - requestedWrench(3)) <= 1.;
+                (achievedForce - requestedWrench.head<3>()).norm() <= .30* _mass * 9.81 &&
+                (achievedMoment - requestedWrench.tail<3>()).norm() <= 2.4 &&
+                std::abs(achievedMoment(0) - requestedWrench(3)) <= 1.2;
         }
     }
     const auto *torqueBounds = _supportTransfer.rearRightLanded() ? &bounds : nullptr;
@@ -548,6 +617,14 @@ void State_Canter::allocateForces(const Vec6 &requestedWrench) {
     }
     _allocatedSupportForceZ = ground.row(2).transpose();
     _supportForceAllocated = true;
+    if (!_diagnosticPath.empty() && active()) {
+        _diagnosticRequestedWrench = requestedWrench;
+        _diagnosticForwardForceByLeg = ground.transpose() * _R0.col(0);
+        _diagnosticAllocatedWrench.head<3>() = ground.rowwise().sum();
+        _diagnosticAllocatedWrench.tail<3>().setZero();
+        for (int i = 0; i < 4; ++i)
+            _diagnosticAllocatedWrench.tail<3>() += feetFromCom.col(i).cross(ground.col(i));
+    }
     const Vec34 force = swingForce - ground;
     if (!force.allFinite()) {
         fail("non-finite foot force");
@@ -589,6 +666,7 @@ void State_Canter::jointTargets() {
             _R.transpose() * (_feetVel.col(i) - _velocity) - _lowState->getGyro().cross(p.col(i));
     }
     _qGoal = _ctrlComp->robotModel->getQ(p, FrameType::BODY); //p and v in body frame
+    if (!_diagnosticPath.empty() && active()) _diagnosticIkInput = p;
 
     for (int i = 0; i < 4; ++i) {
         _jacobians[i] = _ctrlComp->robotModel->getJaco(*_lowState, i);
@@ -739,6 +817,35 @@ void State_Canter::recordDiagnostic() {
     row[140] = _supportTransfer.succeeded();
     row[141] = _lowState->getGyro().norm();
     row[142] = _transferBodyStable;
+    std::fill(row.begin() + 143, row.end(), unavailable);
+    if (active() && _supportForceAllocated && !_fault) {
+        const Vec3 forward = _R0.col(0);
+        const Vec3 sideways = _R0.col(1);
+        row[143] = sideways.dot(_diagnosticRequestedWrench.head<3>());
+        row[144] = sideways.dot(_diagnosticAllocatedWrench.head<3>());
+        row[145] = forward.dot(_diagnosticRequestedWrench.tail<3>());
+        row[146] = forward.dot(_diagnosticAllocatedWrench.tail<3>());
+
+        LowlevelState targetState;
+        targetState.setQ(_qGoal);
+        size_t column = 147;
+        for (int leg : {1, 2}) {
+            const Vec3 planned = _feet.col(leg);
+            const Vec3 ikInput = _position + _R * _diagnosticIkInput.col(leg);
+            const Vec3 ikOutput = _position + _R *
+                _ctrlComp->robotModel->getFootPosition(targetState, leg, FrameType::BODY);
+            for (const Vec3 &target : {planned, ikInput, ikOutput}) {
+                const Vec3 headingTarget = _R0.transpose() * target;
+                for (int axis = 0; axis < 3; ++axis) row[column++] = headingTarget(axis);
+            }
+        }
+        row[column++] = forward.dot(_diagnosticRequestedWrench.head<3>());
+        row[column++] = forward.dot(_diagnosticAllocatedWrench.head<3>());
+        row[column++] = sideways.dot(_diagnosticRequestedWrench.tail<3>());
+        row[column++] = sideways.dot(_diagnosticAllocatedWrench.tail<3>());
+        for (int leg = 0; leg < 4; ++leg)
+            row[column++] = _diagnosticForwardForceByLeg(leg);
+    }
     _diagnosticPrevious = now;
 }
 void State_Canter::applyJointControl() {

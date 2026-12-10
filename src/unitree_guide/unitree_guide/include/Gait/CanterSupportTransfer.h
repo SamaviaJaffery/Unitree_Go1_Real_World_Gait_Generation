@@ -12,6 +12,7 @@ public:
                        FrontLeftReady, FrontLeftSwing, FrontLeftLanding, FrontLeftTimedOut };
 
     void begin(uint32_t tick) {
+        _retriedUnloading = false;
         _lastTick = tick;
         transition(State::Landing);
     }
@@ -21,7 +22,7 @@ public:
                  bool frontLeftFeasible, double swingDuration) {
         const bool newSample = fresh && tick != _lastTick;
         if (newSample) _lastTick = tick;
-        const bool receivingLoaded = force[1] >= 80 && force[2] >= 80;
+        const bool receivingLoaded = force[1] >= 75 && force[2] >= 75;
         _elapsed += dt;
         switch (_state) {
         case State::Inactive:
@@ -34,7 +35,7 @@ public:
         case State::Waiting:
             if (_elapsed >= .40) {
                 transition(State::Holding);
-            } else if (newSample && qualify(receivingLoaded && stable)) {
+            } else if (newSample && qualify(receivingLoaded && stable, _retriedUnloading ? 15 : 3)) {
                 _initialLoad = force;
                 transition(State::Unloading);
             }
@@ -53,7 +54,17 @@ public:
             break;
         case State::Restoring:
             _progress = std::max(0., _progress - dt / .080);
-            if (_progress <= 0.) transition(_succeeded ? State::FrontLeftReady : State::Holding);
+            if (_progress <= 0.) {
+                if (_succeeded) {
+                    transition(State::FrontLeftReady);
+                } else if (!_retriedUnloading) {
+                    // With all support restored, requalify the receiving feet once.
+                    _retriedUnloading = true;
+                    transition(State::Waiting);
+                } else {
+                    transition(State::Holding);
+                }
+            }
             break;
         case State::FrontLeftReady:
             if (_elapsed >= .40) {
@@ -104,9 +115,9 @@ private:
         _samples = 0;
     }
 
-    bool qualify(bool condition) {
+    bool qualify(bool condition, int requiredSamples = 3) {
         _samples = condition ? _samples + 1 : 0;
-        return _samples >= 3;
+        return _samples >= requiredSamples;
     }
 
     bool released(const FootForces &force, int leg, int air) const {
@@ -119,6 +130,7 @@ private:
     int _samples = 0;
     double _elapsed = 0., _progress = 0.;
     bool _succeeded = false;
+    bool _retriedUnloading = false;
     bool _cycleComplete = false;
 };
 
