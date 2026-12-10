@@ -9,11 +9,11 @@ A ROS Noetic workspace for running Unitree Go1 locomotion in Gazebo Classic, bui
 | Gait | How to use it | Status |
 |---|---|---|
 | Trot | Fixed stand → `4` | Default locomotion mode |
-| Walk/crawl | Select the commented crawl configuration in `main.cpp`, rebuild, then use `4` | Simulation configuration; no separate keyboard mode |
+| Walk/crawl | Set `GO1_GAIT=walk` when launching the controller, then use `4` from fixed stand | Four-beat walk using the shared walk/trot controller |
 | Canter | Fixed stand → `6`, then request movement | Experimental simulation controller |
 | Gallop | Fixed stand → `7`, then request movement | Experimental simulation controller |
 
-The current canter uses the touchdown order **right hind → right front + left hind → left front → flight**. Its planned cycle includes overlapping support, including a four-foot support interval. Configurations without that interval have not demonstrated reliable performance in the tests so far. Actual touchdown and flight can differ from the commanded schedule.
+The Gazebo canter schedules **right hind → right front + left hind → left front → flight** over a nominal 240 ms cycle. The hardware controller uses a supported sequence with overlapping stance and load-confirmed transfers. Actual contact timing can differ from the schedule.
 
 ## Requirements
 
@@ -200,7 +200,23 @@ Pausing also stops simulation time. Keyboard-driven state changes may not comple
 
 With the robot supported and in low-level mode, run `./diagnostics/run_go1_diagnostic.sh canter` from the workspace root. Use **L2 + A** for fixed stand and **START** to select canter. Stick input starts the gait. **L2 + B** requests passive damping. Press **Ctrl+C** to save the CSV and console log under `diagnostics/recordings/`. Running the launcher without a gait argument selects trot.
 
-When a canter run ends, the launcher saves an overview and joint-speed PNG beside the CSV. If the run logged a fault, it also saves a close-up of the fastest joint's speed and torque around the last fault. The plotter uses Python 3, NumPy, and Matplotlib. Run `python3 diagnostics/plot_go1_canter.py path/to/recording.csv` to plot an existing recording.
+Hardware canter uses a **470 ms nominal period** and **80 mm swing clearance**. Repeat strides start diagonal unloading 24 ms earlier in the schedule. Measured load and body motion determine when transfer completes, so a full hardware stride can take longer than 470 ms.
+
+### Hardware diagnostic overviews
+
+| Gait | Overview plot | Signals to compare |
+|---|---|---|
+| Walk | [Four-beat walk PNG](diagnostics/overviews/walk-20261123-153915-wh3fUE-overview.png) | Individual feet in swing, commanded and estimated world velocity |
+| Trot | [Diagonal trot PNG](diagnostics/overviews/trot-20261123-144759-3LLbtg-overview.png) | Alternating diagonal pairs, commanded and estimated world velocity |
+| Canter | [Final supported canter PNG](diagnostics/overviews/canter-20261209-160817-N7cHyn-overview.png) | Scheduled stance, raw foot loads, commanded and measured joint speeds |
+
+The four `contact_*` columns describe scheduled stance. The canter recording also includes `foot_force_raw_*` in sensor counts. To plot a locally recorded canter CSV, run the following from the workspace root with Python 3, NumPy and Matplotlib:
+
+```bash
+python3 diagnostics/plot_go1_canter.py path/to/recording.csv
+```
+
+The plotter writes PNGs beside the CSV and adds a joint-speed and torque close-up when a fault is recorded. Its speed plots draw historical reference lines at ±12 rad/s. The hardware controller in this checkpoint uses a 14 rad/s joint-speed limit.
 
 ## Where to find things
 
@@ -210,7 +226,7 @@ When a canter run ends, the launcher saves an overview and joint-speed PNG besid
 | [State_Canter.cpp](src/unitree_guide/unitree_guide/src/FSM/State_Canter.cpp) | Canter control and state transitions |
 | [State_Gallop.cpp](src/unitree_guide/unitree_guide/src/FSM/State_Gallop.cpp) | Gallop control and state transitions |
 | [State_Canter.h](src/unitree_guide/unitree_guide/include/FSM/State_Canter.h) | Canter period, duty factor and leg offsets |
-| [main.cpp](src/unitree_guide/unitree_guide/src/main.cpp) | Default shared gait configuration, including the optional crawl setting |
+| [main.cpp](src/unitree_guide/unitree_guide/src/main.cpp) | Walk/trot gait selection and contact schedules |
 | [unitree_ros](src/unitree_ros/) | Robot models, Gazebo plugins and joint controllers |
 | [foot_contact_plugin.cc](src/unitree_ros/unitree_gazebo/plugin/foot_contact_plugin.cc) | Measured foot-contact states and reported contact forces |
 | [unitree_legged_msgs](src/unitree_legged_msgs/) | ROS command and feedback messages |
